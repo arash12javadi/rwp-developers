@@ -41,6 +41,8 @@ export interface DevListing {
   checked_at: string | null;
   /** Buyer complaints still open on react-wp.com (a count only). */
   open_complaints?: number;
+  /** react-wp.com holds this shop's consent to give buyers its stored copy if the shop stops answering. */
+  backup_consent?: boolean;
 }
 export interface ListingOverview { connected: boolean; domain: string; listings: DevListing[]; refresh_error: string }
 export interface ListingSendResult { listing: DevListing | null; verdict: string; message: string; sent_package: boolean }

@@ -793,6 +793,9 @@ create table if not exists public.dev_listings (
 alter table public.dev_listings add column if not exists open_complaints integer not null default 0;
 -- The public GitHub repository last sent with the listing (owner/name), so react-wp.com can follow its releases itself (20261126).
 alter table public.dev_listings add column if not exists sent_repo text not null default '';
+-- Whether react-wp.com holds this shop's consent to hand its stored copy to buyers if the shop stops answering (20261130).
+-- Given once from "Send to React-WP Marketplace" and never taken back there; this column only mirrors react-wp.com's answer.
+alter table public.dev_listings add column if not exists backup_consent boolean not null default false;
 alter table public.dev_listings enable row level security;
 drop policy if exists "Owners read developer listings" on public.dev_listings;
 create policy "Owners read developer listings"

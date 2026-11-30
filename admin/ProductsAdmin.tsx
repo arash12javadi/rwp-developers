@@ -213,6 +213,7 @@ const LISTING_STATUS: Record<string, string> = {
  */
 function MarketplaceListingPanel({ product, readyToSell }: { product: DevProduct; readyToSell: boolean | null }) {
   const [overview, setOverview] = useState<ListingOverview | null>(null);
+  const [backupConsent, setBackupConsent] = useState(false);
   const [busy, setBusy] = useState('');
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
@@ -239,7 +240,7 @@ function MarketplaceListingPanel({ product, readyToSell }: { product: DevProduct
     setError('');
     setMessage('');
     try {
-      const result = await sendListing(product.id);
+      const result = await sendListing(product.id, priced && backupConsent);
       setMessage(result.sent_package
         ? `Version ${product.current_version} was sent to react-wp.com. ${result.message}`.trim()
         : `Price and payment methods were sent to react-wp.com. ${result.message}`.trim());
@@ -284,6 +285,7 @@ function MarketplaceListingPanel({ product, readyToSell }: { product: DevProduct
           <li>Status: <strong>{LISTING_STATUS[listing.status] || listing.status || 'Sent, no answer yet'}</strong>{listing.checked_at ? ` · checked ${when(listing.checked_at)}` : ''}</li>
           <li>Version on react-wp.com: {listing.sent_version || '—'} · price sent: {listing.sent_price === null ? '—' : price(Number(listing.sent_price))} · last sent {when(listing.sent_at)}</li>
           <li>Automatic updates: {listing.requested ? 'on' : 'off'}</li>
+          {priced && <li>Backup copy for your buyers: {listing.backup_consent ? 'agreed' : 'not agreed'}</li>}
           {(listing.open_complaints || 0) > 0 && (
             <li className={styles.error}>
               {listing.open_complaints} buyer complaint{listing.open_complaints === 1 ? ' is' : 's are'} open on react-wp.com. The marketplace owner reads them and
@@ -296,6 +298,15 @@ function MarketplaceListingPanel({ product, readyToSell }: { product: DevProduct
       )}
       {blockers.length > 0 && (
         <ul className={styles.error} role="status">{blockers.map((text) => <li key={text}>{text}</li>)}</ul>
+      )}
+      {priced && !listing?.backup_consent && (
+        <label className={styles.check}>
+          <input type="checkbox" checked={backupConsent} disabled={busy !== ''} onChange={(event) => setBackupConsent(event.target.checked)} />
+          <span>
+            If my shop stops answering for 30 days, react-wp.com may give the people who bought this plugin its last version from the copy it
+            stores. Buyers see this on the listing, so it cannot be taken back after you send it.
+          </span>
+        </label>
       )}
       <div className={styles.row}>
         <button type="button" className={styles.button} disabled={busy !== '' || !overview || blockers.length > 0} onClick={send}>

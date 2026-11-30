@@ -105,7 +105,17 @@ and your own key signs the licence.
 Notes and limits:
 - The plugin id must not be used by someone else's plugin on react-wp.com, and a plugin is listed from one site only.
 - A free plugin is installed from the marketplace like any free plugin (react-wp.com stores its scanned copy).
-- A plugin with a price is never handed out by react-wp.com; buyers download it from your `/store`.
+- A plugin with a price is never handed out by react-wp.com; buyers download it from your `/store`. The one exception is the
+  **backup copy** below, and only if you agree to it.
+- **Backup copy for your buyers (optional, 20261130).** Above the send button of a priced plugin there is a box: *If my shop stops
+  answering for 30 days, react-wp.com may give the people who bought this plugin its last version from the copy it stores.* Tick it
+  before **Send to React-WP Marketplace** (or **Send update now**). react-wp.com checks your shop once a day by reading its signed
+  revocation list (`/api/plugins/rwp-developers/store/revoked`). After 30 days without an answer signed by your key, it closes
+  **Buy** on your listing; if you agreed, your buyers' connected sites can then install and reinstall the last version react-wp.com
+  stored (protected and watermarked like any sold plugin). Only active, unexpired, unrevoked keys qualify, on the sites the key
+  covers. There are no new versions or support from react-wp.com. As soon as your shop answers again, everything goes back to
+  normal. The listing tells buyers whether you agreed, so **you cannot take it back** after sending it. The plugin screen shows
+  *Backup copy for your buyers: agreed / not agreed*.
 - Buyers can review the plugin on react-wp.com, and report problems to the marketplace owner, by pasting the licence key
   your shop gave them (it is checked against your licence public key). You can answer reviews there when you are signed
   in to react-wp.com with the account the site is connected to. The plugin screen here shows how many complaints are open
@@ -113,7 +123,7 @@ Notes and limits:
 - *Stop sending updates* does not remove the listing; ask the marketplace owner to unlist it. The owner can also reject or
   unlist it, for example after complaints.
 - On Vercel a request body is limited to about 4.5 MB, so a larger package cannot be sent this way yet.
-- Re-apply `schema.sql` after updating (new table `dev_listings`).
+- Re-apply `schema.sql` after updating (new table `dev_listings`; 20261130 adds `dev_listings.backup_consent`).
 
 ### Your marketplace plugins are listed here too
 

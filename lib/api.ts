@@ -118,7 +118,8 @@ export const verifyStored = (versionId: string) => post<{ ok: boolean }>('admin/
 export const importRelease = (input: { repository_url?: string; product_id?: string; accept_findings?: boolean; token?: string }) => post<ImportResult>('admin/source/import', input);
 /** The React-WP marketplace listing of this shop's plugins. `refresh` also asks react-wp.com for each listing's status. */
 export const listingOverview = (refresh = false) => get<ListingOverview>(`admin/listing${refresh ? '?refresh=1' : ''}`);
-export const sendListing = (productId: string) => post<ListingSendResult>('admin/listing/send', { product_id: productId });
+export const sendListing = (productId: string, backupConsent = false) =>
+  post<ListingSendResult>('admin/listing/send', { product_id: productId, backup_consent: backupConsent });
 export const stopListing = (productId: string) => post<{ listing: ListingOverview['listings'][number] }>('admin/listing/stop', { product_id: productId });
 
 /** The ZIP goes as multipart, so a large package is not base64-inflated into a JSON body. */

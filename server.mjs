@@ -412,7 +412,7 @@ const developersServer = {
       await requireOwner(ctx);
       const productId = isUuid(ctx.json()?.product_id);
       await refuseManaged(ctx, { productId });
-      return { status: 200, body: await sendToMarketplace(ctx, { productId }) };
+      return { status: 200, body: await sendToMarketplace(ctx, { productId, backupConsent: ctx.json()?.backup_consent === true }) };
     },
 
     'POST admin/listing/stop': async (ctx) => {

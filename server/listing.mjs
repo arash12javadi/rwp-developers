@@ -21,7 +21,7 @@ import { storedSecretNames } from './secrets.mjs';
 import { assertReadyToSell, readPaymentsConfig } from './store.mjs';
 
 const enc = encodeURIComponent;
-const LISTING_COLUMNS = 'product_id,requested,sent_version,sent_price,sent_repo,status,message,error,plugin_id,sent_at,checked_at,open_complaints';
+const LISTING_COLUMNS = 'product_id,requested,sent_version,sent_price,sent_repo,status,message,error,plugin_id,sent_at,checked_at,open_complaints,backup_consent';
 
 /**
  * The repository react-wp.com may follow for a plugin's releases: a free plugin's public GitHub repository (owner/name), else ''.
@@ -74,6 +74,7 @@ export async function listingOverview(ctx, { io = linkIo(ctx), refresh = false, 
         await saveListing(ctx, product.id, {
           status: String(entry.status || ''), plugin_id: entry.plugin_id || null, checked_at: now,
           open_complaints: Math.max(0, Math.trunc(Number(entry.open_complaints) || 0)),
+          backup_consent: entry.backup_consent === true,
         });
       }
     } catch (error) {
@@ -88,7 +89,7 @@ export async function listingOverview(ctx, { io = linkIo(ctx), refresh = false, 
  * Sends one plugin to the marketplace: its price, ready payment methods and licence public key, and its package when react-wp.com
  * does not have the version this shop offers yet. Throws a sentence the owner can act on.
  */
-export async function sendToMarketplace(ctx, { productId, io = linkIo(ctx), fetchImpl } = {}) {
+export async function sendToMarketplace(ctx, { productId, backupConsent = false, io = linkIo(ctx), fetchImpl } = {}) {
   const product = (await select(ctx, `dev_products?id=eq.${enc(productId)}&select=id,slug,title,price,status,category,current_version,managed_by,source_repo,source_private`, 'service'))[0];
   if (!product) throw new HttpError(404, 'That plugin does not exist.');
   if (product.managed_by) throw new HttpError(409, 'This plugin is already managed by the Marketplace.');
@@ -114,6 +115,8 @@ export async function sendToMarketplace(ctx, { productId, io = linkIo(ctx), fetc
   form.append('category', String(product.category || ''));
   // react-wp.com links this repository to the listing and looks for new releases there itself (free, public repositories only).
   if (repo) form.append('source_repo', repo);
+  // The owner agreed (once, never taken back on react-wp.com) that buyers get react-wp.com's stored copy if this shop stops answering.
+  if (backupConsent === true) form.append('backup_consent', '1');
   if (sendPackage) {
     const version = (await select(ctx, `dev_versions?product_id=eq.${enc(product.id)}&version=eq.${enc(product.current_version)}&status=eq.published&select=version,storage_path,changelog`, 'service'))[0];
     if (!version) throw new HttpError(409, `Version ${product.current_version} is not published in your shop, so it cannot be sent.`);
@@ -143,6 +146,7 @@ export async function sendToMarketplace(ctx, { productId, io = linkIo(ctx), fetc
     message,
     error: '',
     plugin_id: body.listing?.plugin_id || listing?.plugin_id || null,
+    backup_consent: body.listing?.backup_consent === true || Boolean(listing?.backup_consent),
     sent_at: now,
     checked_at: now,
   });
