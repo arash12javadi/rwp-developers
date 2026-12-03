@@ -6,6 +6,8 @@ import {
 } from '../lib/api';
 import type { DevListing, DevProduct, DevVersion, ImportResult, ListingOverview, UploadResult, VetReportShape } from '../lib/types';
 import { readyToSell } from '../lib/readiness';
+import { normalizeRules, type SellingRules } from '../lib/sellingRules.mjs';
+import SellingRulesEditor from './SellingRulesEditor';
 import styles from '../developers.module.css';
 
 const CATEGORIES = ['utility', 'commerce', 'marketing', 'seo', 'media', 'developer', 'integration'];
@@ -329,6 +331,7 @@ function ProductPanel({ product, onChanged, onDeleted, onClose }: { product: Dev
   const [days, setDays] = useState(product.license_days ? String(product.license_days) : '');
   const [status, setStatus] = useState(product.status);
   const [releaseSource, setReleaseSource] = useState<'github' | 'zip'>(product.release_source === 'zip' ? 'zip' : 'github');
+  const [rules, setRules] = useState<SellingRules>(() => normalizeRules(product.selling_rules));
   const [token, setToken] = useState('');
   const [busy, setBusy] = useState('');
   const [message, setMessage] = useState('');
@@ -343,7 +346,7 @@ function ProductPanel({ product, onChanged, onDeleted, onClose }: { product: Dev
     setError('');
     setMessage('');
     try {
-      await saveProduct({ id: product.id, title, description, category, price: Number(amount), license_days: days.trim() ? Number(days) : null, status, release_source: releaseSource });
+      await saveProduct({ id: product.id, title, description, category, price: Number(amount), license_days: days.trim() ? Number(days) : null, status, release_source: releaseSource, selling_rules: rules });
       setMessage('Saved.');
       onChanged();
     } catch (saveError) {
@@ -461,6 +464,7 @@ function ProductPanel({ product, onChanged, onDeleted, onClose }: { product: Dev
           <label htmlFor={`x-${product.id}`}>Description</label>
           <textarea id={`x-${product.id}`} className={styles.textarea} rows={3} value={description} disabled={busy !== ''} onChange={(event) => setDescription(event.target.value)} />
         </div>
+        <SellingRulesEditor value={rules} onChange={setRules} disabled={busy !== ''} />
         <p className={styles.hint}>
           {product.current_version ? `The shop offers version ${product.current_version}.` : 'No version is published yet, so this plugin cannot be put on sale.'}
           {' '}The shop offers the newest published version of the source you choose; until that source has a version, the other one is offered.
@@ -519,6 +523,7 @@ export default function ProductsAdmin() {
   const [openId, setOpenId] = useState('');
   const [mode, setMode] = useState<'' | 'new' | 'github'>('');
   const [slug, setSlug] = useState('');
+  const [newRules, setNewRules] = useState<SellingRules>(() => normalizeRules({}));
   const [title, setTitle] = useState('');
   const [repo, setRepo] = useState('');
   const [repoToken, setRepoToken] = useState('');
@@ -551,9 +556,10 @@ export default function ProductsAdmin() {
     setError('');
     setMessage('');
     try {
-      const { product } = await saveProduct({ slug: slug.trim().toLowerCase(), title: title.trim() });
+      const { product } = await saveProduct({ slug: slug.trim().toLowerCase(), title: title.trim(), selling_rules: newRules });
       setSlug('');
       setTitle('');
+      setNewRules(normalizeRules({}));
       setMode('');
       setMessage(`“${product.title}” was created as a draft. Upload a version, then put it on sale.`);
       load();
@@ -615,6 +621,7 @@ export default function ProductsAdmin() {
             </div>
           </div>
           <p className={styles.hint}>The id is what <code>manifest.json</code> says and what licence keys are issued for; it cannot be changed later.</p>
+          <SellingRulesEditor value={newRules} onChange={setNewRules} disabled={busy} />
           <button type="submit" className={styles.button} disabled={busy}>{busy ? 'Creating…' : 'Create'}</button>
         </form>
       )}

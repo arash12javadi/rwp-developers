@@ -111,7 +111,7 @@ function RefundRow({ row, onDone }: { row: DevRefund; onDone: (message: string) 
         {' · '}{row.refund_method === 'stripe' ? 'Card (Stripe)' : row.refund_method && row.refund_method !== 'manual' ? `${row.refund_method}: refunded automatically` : 'Sent by hand (USDT or another method)'}
         {order ? ` · order ${usd(order.amount)} on ${when(order.created_at)}` : ''}
       </p>
-      {row.automatic && <p className={styles.hint}>Automatic refund: the buyer asked within 28 days of the payment, so it cannot be declined or cancelled.</p>}
+      {row.automatic && <p className={styles.hint}>Automatic refund: the buyer asked inside the plugin's guaranteed refund period (28 days unless you set another in its terms of sale), so it cannot be declined or cancelled.</p>}
       {row.reason && <p><strong>Buyer:</strong> {row.reason}</p>}
       {row.owner_note && <p><strong>You:</strong> {row.owner_note}</p>}
       {row.status === 'declined' && row.origin === 'buyer' && (

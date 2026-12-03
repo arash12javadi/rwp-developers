@@ -45,3 +45,9 @@
 .price { font-weight: 700; font-size: 16px; }
 .methods { display: flex; gap: 6px; flex-wrap: wrap; }
 .licence { word-break: break-all; }
+.terms { list-style: none; margin: 8px 0 0; padding: 0; font-size: 13px; color: #3c434a; display: grid; gap: 2px; }
+.termLimited { color: #8a4b00; }
+.rulesBox { border: 1px solid #dcdcde; border-radius: 8px; padding: 12px 14px; margin: 14px 0; background: #fafafa; }
+.rulesTitle { margin: 0 0 4px; font-size: 15px; font-weight: 600; }
+.rulesGrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px 14px; margin-top: 10px; }
+.rulesPreview { margin: 10px 0 0; padding: 8px 10px; background: #fff; border: 1px dashed #c3c4c7; border-radius: 6px; }

@@ -5,6 +5,7 @@ import {
   withdrawRefund,
 } from '../lib/api';
 import type { DevRefund, DevRefundStatus, MyLicense, StoreCatalog, StoreProduct } from '../lib/types';
+import { describeRules, refundWindow } from '../lib/sellingRules.mjs';
 import styles from '../developers.module.css';
 
 const errorText = (error: unknown, fallback: string) => (error instanceof Error && error.message ? error.message : fallback);
@@ -153,6 +154,7 @@ export default function Store({ title = 'Plugins', intro = '' }: { title?: strin
               <h2 className={styles.cardTitle}>{product.title}</h2>
               <span className={styles.cardMeta}>{product.category} · version {product.version}</span>
               <p className={styles.cardText}>{product.description || 'No description yet.'}</p>
+              <SellingTerms rules={product.selling_rules} />
               <div className={styles.cardFoot}>
                 <span className={styles.price}>{priceLabel(product)}</span>
                 {owned(product) ? (
@@ -226,6 +228,20 @@ const REFUND_STATUS: Record<DevRefundStatus, string> = {
   cancelled: 'Request withdrawn',
 };
 
+/** What the seller promises: refund, support and updates, from the plugin's selling rules (the standard ones when none were chosen). */
+function SellingTerms({ rules }: { rules: StoreProduct['selling_rules'] }) {
+  const lines = describeRules(rules);
+  const full = rules as { terms_url?: string; support_contact?: string; notes?: string } | undefined;
+  return (
+    <ul className={styles.terms} aria-label="Terms of sale">
+      {lines.map((line) => <li key={line.key} className={line.tone === 'limited' ? styles.termLimited : undefined}><strong>{line.label}:</strong> {line.text}</li>)}
+      {full?.notes ? <li>{full.notes}</li> : null}
+      {full?.terms_url ? <li><a href={full.terms_url} target="_blank" rel="noreferrer noopener">Seller's terms</a></li> : null}
+      {full?.support_contact ? <li>Support: {/^https?:/i.test(full.support_contact) ? <a href={full.support_contact} target="_blank" rel="noreferrer noopener">{full.support_contact}</a> : <a href={`mailto:${full.support_contact}`}>{full.support_contact}</a>}</li> : null}
+    </ul>
+  );
+}
+
 /** The refund column of one purchase: its latest request, the shop's answer, and "Ask for a refund" when that is possible. */
 function RefundCell({ license, requests, onDone }: { license: MyLicense; requests: DevRefund[]; onDone: (message: string) => Promise<void> }) {
   const [asking, setAsking] = useState(false);
@@ -237,9 +253,11 @@ function RefundCell({ license, requests, onDone }: { license: MyLicense; request
   const open = requests.find((row) => ['requested', 'approved', 'processing'].includes(row.status));
   const declined = requests.some((row) => row.status === 'declined');
   const left = Math.round((Number(license.amount || 0) - Number(license.refunded_amount || 0)) * 100) / 100;
-  // Within 28 days of the payment the refund is automatic (no reason, no decision; an earlier "no" does not count).
-  const owed = Boolean(license.paid_at) && Date.now() - Date.parse(String(license.paid_at)) <= 28 * 24 * 60 * 60 * 1000;
-  const canAsk = license.order_status === 'paid' && left > 0 && !open && (!declined || owed);
+  // Inside the seller's refund window (28 days unless they chose another) an automatic refund needs no reason and no decision, and an
+  // earlier "no" does not count. A seller who refunds on request only accepts requests inside the window; one who refunds nothing, none.
+  const refundTerms = refundWindow(license.selling_rules, license.paid_at);
+  const owed = refundTerms.guaranteed;
+  const canAsk = license.order_status === 'paid' && left > 0 && !open && refundTerms.canAsk && (!declined || owed);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -249,7 +267,7 @@ function RefundCell({ license, requests, onDone }: { license: MyLicense; request
       const result = await askForRefund(license.order_id, reason.trim(), amount.trim() ? Number(amount) : null);
       setAsking(false);
       await onDone(result.automatic
-        ? (result.sent ? 'Refunded automatically (within 28 days of your payment). It shows on your statement within a few days.' : 'Your refund was approved automatically (within 28 days of your payment). The shop sends it back by hand, which can take a few days.')
+        ? (result.sent ? `Refunded automatically (within ${refundTerms.days} days of your payment). It shows on your statement within a few days.` : `Your refund was approved automatically (within ${refundTerms.days} days of your payment). The shop sends it back by hand, which can take a few days.`)
         : 'Your refund request was sent to the shop. The answer appears here.');
     } catch (submitError) {
       setError(errorText(submitError, 'Could not send the request.'));
@@ -296,7 +314,7 @@ function RefundCell({ license, requests, onDone }: { license: MyLicense; request
       )}
       {canAsk && (asking ? (
         <form onSubmit={submit}>
-          {owed && <p className={styles.hint}>Within 28 days of your payment: you get your money back without discussion.</p>}
+          {owed && <p className={styles.hint}>Within {refundTerms.days} days of your payment: you get your money back without discussion.</p>}
           <label className={styles.hint} htmlFor={`why-${license.id}`}>{owed ? 'Why (optional; the shop reads it)' : 'Why do you want a refund? The shop reads this.'}</label>
           <textarea id={`why-${license.id}`} className={styles.textarea} rows={3} maxLength={2000} value={reason} disabled={busy} onChange={(event) => setReason(event.target.value)} />
           <label className={styles.hint} htmlFor={`amt-${license.id}`}>Amount (empty = all ${left.toFixed(2)})</label>

@@ -19,9 +19,10 @@ import { HttpError, readPackage, select, upsert } from './supabase.mjs';
 import { gatewayChecks } from './payments.mjs';
 import { storedSecretNames } from './secrets.mjs';
 import { assertReadyToSell, readPaymentsConfig } from './store.mjs';
+import { canonicalRules, normalizeRules } from '../lib/sellingRules.mjs';
 
 const enc = encodeURIComponent;
-const LISTING_COLUMNS = 'product_id,requested,sent_version,sent_price,sent_repo,status,message,error,plugin_id,sent_at,checked_at,open_complaints,backup_consent';
+const LISTING_COLUMNS = 'product_id,requested,sent_version,sent_price,sent_repo,status,message,error,plugin_id,sent_at,checked_at,open_complaints,backup_consent,sent_rules';
 
 /**
  * The repository react-wp.com may follow for a plugin's releases: a free plugin's public GitHub repository (owner/name), else ''.
@@ -90,7 +91,7 @@ export async function listingOverview(ctx, { io = linkIo(ctx), refresh = false, 
  * does not have the version this shop offers yet. Throws a sentence the owner can act on.
  */
 export async function sendToMarketplace(ctx, { productId, backupConsent = false, io = linkIo(ctx), fetchImpl } = {}) {
-  const product = (await select(ctx, `dev_products?id=eq.${enc(productId)}&select=id,slug,title,price,status,category,current_version,managed_by,source_repo,source_private`, 'service'))[0];
+  const product = (await select(ctx, `dev_products?id=eq.${enc(productId)}&select=id,slug,title,price,status,category,current_version,managed_by,source_repo,source_private,selling_rules`, 'service'))[0];
   if (!product) throw new HttpError(404, 'That plugin does not exist.');
   if (product.managed_by) throw new HttpError(409, 'This plugin is already managed by the Marketplace.');
   const repo = followedRepo(product);
@@ -113,6 +114,8 @@ export async function sendToMarketplace(ctx, { productId, backupConsent = false,
   form.append('payment_methods', methods.join(','));
   form.append('license_public_key', String(settings?.license_public_key || ''));
   form.append('category', String(product.category || ''));
+  // The terms this plugin is sold under (refund, support, updates), shown on its marketplace card. Public by nature; no secrets.
+  form.append('selling_rules', JSON.stringify(normalizeRules(product.selling_rules)));
   // react-wp.com links this repository to the listing and looks for new releases there itself (free, public repositories only).
   if (repo) form.append('source_repo', repo);
   // The owner agreed (once, never taken back on react-wp.com) that buyers get react-wp.com's stored copy if this shop stops answering.
@@ -142,6 +145,7 @@ export async function sendToMarketplace(ctx, { productId, backupConsent = false,
     sent_version: sendPackage ? product.current_version : listing.sent_version,
     sent_price: price,
     sent_repo: repo,
+    sent_rules: canonicalRules(product.selling_rules),
     status: String(body.listing?.status || (body.verdict === 'rejected' ? 'rejected' : '')),
     message,
     error: '',
@@ -162,12 +166,14 @@ export async function autoSendListing(ctx, productId, { io, fetchImpl } = {}) {
     if (!productId) return { sent: false };
     const listing = await readListing(ctx, productId);
     if (!listing?.requested) return { sent: false };
-    const product = (await select(ctx, `dev_products?id=eq.${enc(productId)}&select=price,status,current_version,source_repo,source_private`, 'service'))[0];
+    const product = (await select(ctx, `dev_products?id=eq.${enc(productId)}&select=price,status,current_version,source_repo,source_private,selling_rules`, 'service'))[0];
     if (!product || product.status !== 'published' || !product.current_version) return { sent: false };
     const priceChanged = listing.sent_price === null || Number(listing.sent_price) !== Number(product.price);
     // A repository react-wp.com does not know yet (a listing sent before repositories were sent, or a plugin linked since).
     const repoChanged = followedRepo(product) !== String(listing.sent_repo || '');
-    if (listing.sent_version === product.current_version && !priceChanged && !repoChanged) return { sent: false };
+    // Changed selling rules go too. A listing sent before rules existed has none recorded, which counts as the standard rules.
+    const rulesChanged = canonicalRules(product.selling_rules) !== (listing.sent_rules || canonicalRules(undefined));
+    if (listing.sent_version === product.current_version && !priceChanged && !repoChanged && !rulesChanged) return { sent: false };
     await sendToMarketplace(ctx, { productId, ...(io ? { io } : {}), ...(fetchImpl ? { fetchImpl } : {}) });
     return { sent: true };
   } catch (error) {
@@ -177,7 +183,7 @@ export async function autoSendListing(ctx, productId, { io, fetchImpl } = {}) {
   }
 }
 
-/** Every requested listing that has something react-wp.com does not have yet (version, price, repository) is sent. Never throws. */
+/** Every requested listing that has something react-wp.com does not have yet (version, price, repository, selling rules) is sent. Never throws. */
 export async function autoSendPending(ctx, { io, fetchImpl } = {}) {
   const rows = await select(ctx, 'dev_listings?requested=eq.true&select=product_id', 'service').catch(() => []);
   let sent = 0;

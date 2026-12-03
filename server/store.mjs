@@ -17,6 +17,7 @@ import { vetFiles } from '../../../server/pluginVet.mjs';
 import { latestReleaseTag } from './releaseProbe.mjs';
 import { isCommercialPlugin } from '../../../src/lib/pluginLicense.js';
 import { isDevEditionPlugin } from '../../../src/lib/pluginEdition.js';
+import { checkRules } from '../lib/sellingRules.mjs';
 import { HttpError, deletePackage, insert, readPackage, remove, rpc, select, signedPackageUrl, update, uploadPackage } from './supabase.mjs';
 import {
   clearSecret, clearSourceToken, licenseKeys, publicLicenseKey, readSecret, readSourceToken, requireSecretBox, secretsStatus, storedSecretNames,
@@ -153,6 +154,12 @@ const productPatch = (body, { creating }) => {
       if (!Number.isInteger(days) || days < 1 || days > 3650) throw new HttpError(400, 'A licence lasts between 1 and 3650 days, or leave it empty for a lifetime licence.');
       patch.license_days = days;
     }
+  }
+  if (body.selling_rules !== undefined) {
+    // Refund, support and updates terms. A rule that cannot be understood is refused with the reason, never quietly replaced.
+    const { rules, problems } = checkRules(body.selling_rules);
+    if (problems.length) throw new HttpError(400, problems.join(' '));
+    patch.selling_rules = rules;
   }
   if (body.status !== undefined) {
     if (!['draft', 'published', 'archived'].includes(String(body.status))) throw new HttpError(400, 'Choose draft, published or archived.');

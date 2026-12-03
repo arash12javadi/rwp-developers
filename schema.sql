@@ -32,6 +32,14 @@ create table if not exists public.dev_products (
 create unique index if not exists dev_products_source_repo_idx on public.dev_products (lower(source_repo)) where source_repo <> '';
 create index if not exists dev_products_status_idx on public.dev_products(status);
 
+-- Selling rules (20261203): the terms the developer sells a plugin under, as one JSON object (see lib/sellingRules.mjs for the shape:
+-- refund mode and days, support, updates, contact, terms link, note). Empty = the standard 28 days the shop always gave. The refund
+-- window in dev_refund_open is the one rule the database enforces; the rest are promises shown to buyers on the shop and on the marketplace card.
+alter table public.dev_products add column if not exists selling_rules jsonb not null default '{}'::jsonb;
+alter table public.dev_products drop constraint if exists dev_products_selling_rules_check;
+alter table public.dev_products add constraint dev_products_selling_rules_check
+  check (jsonb_typeof(selling_rules) = 'object' and pg_column_size(selling_rules) < 4000);
+
 -- One row per uploaded version. The package itself is a private object in Storage (`storage_path`); only the
 -- server ever reads it, and only for a buyer whose licence verifies.
 create table if not exists public.dev_versions (
@@ -203,7 +211,7 @@ create or replace function public.dev_store_catalog()
 returns jsonb language sql stable security definer set search_path = public as $$
   select coalesce(jsonb_agg(jsonb_build_object(
     'id', p.id, 'slug', p.slug, 'title', p.title, 'description', p.description, 'category', p.category,
-    'price', p.price, 'license_days', p.license_days, 'version', p.current_version,
+    'price', p.price, 'license_days', p.license_days, 'version', p.current_version, 'selling_rules', p.selling_rules,
     'changelog', coalesce(v.changelog, ''), 'size', coalesce(v.size, 0), 'updated_at', coalesce(v.created_at, p.updated_at)
   ) order by p.title), '[]'::jsonb)
   from public.dev_products p
@@ -345,7 +353,7 @@ begin
       'id', l.id, 'plugin', p.slug, 'title', p.title, 'license_key', l.license_key, 'status', l.status,
       'expires_at', l.expires_at, 'domain', l.domain, 'version', p.current_version, 'created_at', l.created_at,
       'order_id', o.id, 'order_status', o.status, 'amount', o.amount, 'currency', o.currency, 'provider', o.provider,
-      'refunded_amount', o.refunded_amount, 'paid_at', o.paid_at
+      'refunded_amount', o.refunded_amount, 'paid_at', o.paid_at, 'selling_rules', p.selling_rules
     ) order by l.created_at desc)
     from public.dev_licenses l
     join public.dev_products p on p.id = l.product_id
@@ -404,6 +412,10 @@ declare
   v_amount numeric;
   v_row public.dev_refunds%rowtype;
   v_auto boolean;
+  v_rules jsonb;
+  v_mode text;
+  v_days integer;
+  v_inside boolean;
 begin
   if auth.role() <> 'service_role' then
     raise exception 'Only the server can open a refund request.' using errcode = '42501';
@@ -415,7 +427,19 @@ begin
   if v_order.status <> 'paid' or v_order.amount <= 0 then
     raise exception 'Only a paid order can be refunded.' using errcode = '22023';
   end if;
-  v_auto := now() - coalesce(v_order.paid_at, v_order.created_at) <= interval '28 days';
+  -- The developer's own refund rule for this plugin (default: automatic within 28 days).
+  select coalesce(p.selling_rules, '{}'::jsonb) into v_rules from public.dev_products p where p.id = v_order.product_id;
+  v_rules := coalesce(v_rules, '{}'::jsonb);
+  v_mode := case when v_rules ->> 'refund' in ('automatic', 'review', 'none') then v_rules ->> 'refund' else 'automatic' end;
+  v_days := case when coalesce(v_rules ->> 'refund_days', '') ~ '^[0-9]{1,3}$' then least(greatest((v_rules ->> 'refund_days')::integer, 1), 365) else 28 end;
+  if v_mode = 'none' then
+    raise exception 'The seller sells this plugin without refunds. If something is wrong with it, write to the seller.' using errcode = '22023';
+  end if;
+  v_inside := now() - coalesce(v_order.paid_at, v_order.created_at) <= make_interval(days => v_days);
+  if v_mode = 'review' and not v_inside then
+    raise exception 'The refund period of % days has passed, so this plugin can no longer be refunded on request.', v_days using errcode = '22023';
+  end if;
+  v_auto := v_mode = 'automatic' and v_inside;
   if not v_auto and length(trim(coalesce(p_reason, ''))) < 10 then
     raise exception 'Tell the shop why you want a refund (at least a sentence).' using errcode = '22023';
   end if;
@@ -427,7 +451,7 @@ begin
   if exists (select 1 from public.dev_refunds where order_id = v_order.id and status in ('requested', 'approved', 'processing')) then
     raise exception 'There is already an open refund request for this order.' using errcode = '23505';
   end if;
-  -- Within the 28 days an earlier "no" does not count: the refund is guaranteed.
+  -- Inside an automatic window an earlier "no" does not count: the refund is guaranteed.
   if not v_auto and exists (select 1 from public.dev_refunds where order_id = v_order.id and status = 'declined') then
     raise exception 'The shop already decided that this order is not refunded.' using errcode = '22023';
   end if;
@@ -437,7 +461,7 @@ begin
   insert into public.dev_refunds (order_id, buyer_id, amount, currency, reason, origin, status, automatic, owner_note, decided_at)
   values (v_order.id, v_order.buyer_id, round(v_amount, 2), v_order.currency, left(trim(coalesce(p_reason, '')), 2000), 'buyer',
           case when v_auto then 'approved' else 'requested' end, v_auto,
-          case when v_auto then 'Refunded automatically: asked within 28 days of the purchase.' else '' end,
+          case when v_auto then format('Refunded automatically: asked within %s days of the purchase.', v_days) else '' end,
           case when v_auto then now() else null end)
   returning * into v_row;
   return to_jsonb(v_row);
@@ -796,6 +820,8 @@ alter table public.dev_listings add column if not exists sent_repo text not null
 -- Whether react-wp.com holds this shop's consent to hand its stored copy to buyers if the shop stops answering (20261130).
 -- Given once from "Send to React-WP Marketplace" and never taken back there; this column only mirrors react-wp.com's answer.
 alter table public.dev_listings add column if not exists backup_consent boolean not null default false;
+-- The selling rules last sent with the listing (canonical text, lib/sellingRules.mjs), so a changed rule is sent by itself (20261203).
+alter table public.dev_listings add column if not exists sent_rules text not null default '';
 alter table public.dev_listings enable row level security;
 drop policy if exists "Owners read developer listings" on public.dev_listings;
 create policy "Owners read developer listings"

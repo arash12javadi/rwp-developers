@@ -1,3 +1,5 @@
+import type { SellingRules } from './sellingRules.mjs';
+
 export type ProductStatus = 'draft' | 'published' | 'archived';
 
 export interface DevProduct {
@@ -8,6 +10,8 @@ export interface DevProduct {
   category: string;
   price: number;
   license_days: number | null;
+  /** Refund, support and updates terms; empty until the developer chooses (then the standard 28-day rules apply). */
+  selling_rules?: Partial<SellingRules>;
   status: ProductStatus;
   current_version: string;
   source_repo: string;
@@ -101,6 +105,7 @@ export interface StoreProduct {
   category: string;
   price: number;
   license_days: number | null;
+  selling_rules?: Partial<SellingRules>;
   version: string;
   changelog: string;
   size: number;
@@ -126,6 +131,8 @@ export interface MyLicense {
   provider: DevOrder['provider'];
   refunded_amount: number;
   paid_at: string | null;
+  /** The plugin's selling rules, which decide the refund window shown to the buyer. */
+  selling_rules?: Partial<SellingRules>;
 }
 
 /** requested -> approved | declined (final) | cancelled; approved -> processing -> refunded (or back to approved with the error). */
