@@ -240,10 +240,10 @@ async function settleCurrentVersion(ctx, productId) {
 }
 
 /**
- * Scans and stores one package for a plugin and records it. `acceptFindings` is the developer's explicit "I have read what
- * the scan found": without it a package with advisory findings is stored but held back. A blocking finding is never stored.
+ * Reads and scans one package and refuses it if it cannot be stored. Writes nothing, so a caller can run it before it
+ * creates or changes anything.
  */
-export async function storeVersion(ctx, { product, version, changelog, bytes, acceptFindings, userId, vetExtra = {} }) {
+function checkPackage({ slug, version, bytes, vetExtra = {} }) {
   if (!bytes?.length) throw new HttpError(400, 'Choose the plugin ZIP to upload.');
   if (bytes.length > MAX_PACKAGE_BYTES) throw new HttpError(413, `The package is ${Math.round(bytes.length / 1024 / 1024)} MB. The limit is ${MAX_PACKAGE_BYTES / 1024 / 1024} MB.`);
   let packed;
@@ -253,8 +253,8 @@ export async function storeVersion(ctx, { product, version, changelog, bytes, ac
     throw asHttp(error);
   }
   const manifest = packed.manifest;
-  if (manifest.id !== product.slug) {
-    throw new HttpError(422, `This package is plugin "${manifest.id || ''}", but you are uploading to "${product.slug}". The manifest id has to match.`);
+  if (manifest.id !== slug) {
+    throw new HttpError(422, `This package is plugin "${manifest.id || ''}", but you are uploading to "${slug}". The manifest id has to match.`);
   }
   const declared = String(manifest.version || '').trim();
   const wanted = String(version || declared).trim();
@@ -264,8 +264,19 @@ export async function storeVersion(ctx, { product, version, changelog, bytes, ac
   const report = { ...vetFiles(packed.entries, { docsAreInert: true }), ...vetExtra };
   const severity = severityOf(report);
   if (severity === 'critical') {
-    throw Object.assign(new HttpError(422, `The scan found a problem that blocks this package: ${(report.flags || []).slice(0, 3).join('; ') || 'see the report'}. Nothing was stored.`), { report });
+    // Name what blocks, not the warnings (network calls, storage access) found beside it.
+    const blocking = (report.flags || []).filter((flag) => /^(Disallowed pattern|Server secret|Missing|Invalid)/.test(flag));
+    throw Object.assign(new HttpError(422, `The scan found a problem that blocks this package: ${(blocking.length ? blocking : report.flags || []).slice(0, 3).join('; ') || 'see the report'}. Nothing was stored.`), { report });
   }
+  return { packed, wanted, report, severity };
+}
+
+/**
+ * Scans and stores one package for a plugin and records it. `acceptFindings` is the developer's explicit "I have read what
+ * the scan found": without it a package with advisory findings is stored but held back. A blocking finding is never stored.
+ */
+export async function storeVersion(ctx, { product, version, changelog, bytes, acceptFindings, userId, vetExtra = {} }) {
+  const { packed, wanted, report, severity } = checkPackage({ slug: product.slug, version, bytes, vetExtra });
   const status = severity === 'clean' || acceptFindings ? 'published' : 'held';
   const path = `${product.slug}/${wanted}/${product.slug}-${wanted}.zip`;
   await uploadPackage(ctx, path, packed.zip);
@@ -344,28 +355,49 @@ export async function importFromRelease(ctx, { productId, repositoryUrl, acceptF
     return { changed: false, version: candidate.version, message: `${candidate.version} is already in your shop; nothing new.` };
   }
 
-  if (!product) {
+  const created = !product;
+  if (created) {
     const taken = await select(ctx, `dev_products?slug=eq.${enc(candidate.id)}&select=id`, 'service');
     if (taken[0]) throw new HttpError(409, `You already have a plugin with the id "${candidate.id}". Open it and import the release there instead.`);
+  }
+  // Scanned before anything is written: a refused release must not leave a draft plugin or a repository link behind.
+  const vetExtra = { source: candidate.report.source };
+  try {
+    checkPackage({ slug: product?.slug || candidate.id, version: candidate.version, bytes: candidate.zip, vetExtra });
+  } catch (error) {
+    if (product) await update(ctx, 'dev_products', `id=eq.${enc(product.id)}`, { source_checked_at: new Date().toISOString(), source_error: String(error?.message || error).slice(0, 600) }, 'service').catch(() => {});
+    throw error;
+  }
+  if (created) {
     product = await insert(ctx, 'dev_products', {
       slug: candidate.id, title: candidate.manifest.name.slice(0, 120), description: (candidate.manifest.description || candidate.repository.description || '').slice(0, 4000),
       category: CATEGORIES.includes(candidate.manifest.category) ? candidate.manifest.category : 'utility',
       status: 'draft', created_by: userId,
     }, 'service');
   }
-  await update(ctx, 'dev_products', `id=eq.${enc(product.id)}`, {
-    source_repo: candidate.repository.fullName.toLowerCase(), source_repo_id: candidate.repository.id, source_private: Boolean(candidate.repository.private),
-    source_checked_at: new Date().toISOString(), source_last_tag: candidate.release.tag, source_error: '',
-  }, 'service');
-  if (candidate.repository.private && String(token || '').trim()) await writeSourceToken(ctx, product.id, token);
+  let stored;
+  try {
+    await update(ctx, 'dev_products', `id=eq.${enc(product.id)}`, {
+      source_repo: candidate.repository.fullName.toLowerCase(), source_repo_id: candidate.repository.id, source_private: Boolean(candidate.repository.private),
+      source_checked_at: new Date().toISOString(), source_last_tag: candidate.release.tag, source_error: '',
+    }, 'service');
+    if (candidate.repository.private && String(token || '').trim()) await writeSourceToken(ctx, product.id, token);
 
-  // The package was already scanned and re-packed by the release reader; storeVersion scans the stored bytes again, so
-  // what is judged is exactly what is kept.
-  const stored = await storeVersion(ctx, {
-    product: { ...product, current_version: product.current_version || '' },
-    version: candidate.version, changelog: candidate.release.body, bytes: candidate.zip, acceptFindings, userId,
-    vetExtra: { source: candidate.report.source },
-  });
+    // The package was already scanned and re-packed by the release reader; storeVersion scans the stored bytes again, so
+    // what is judged is exactly what is kept.
+    stored = await storeVersion(ctx, {
+      product: { ...product, current_version: product.current_version || '' },
+      version: candidate.version, changelog: candidate.release.body, bytes: candidate.zip, acceptFindings, userId,
+      vetExtra,
+    });
+  } catch (error) {
+    // Storing failed after the draft was made (storage or database): take the empty draft away so the import can be retried.
+    if (created) {
+      await clearSourceToken(ctx, product.id).catch(() => {});
+      await remove(ctx, 'dev_products', `id=eq.${enc(product.id)}`).catch(() => {});
+    }
+    throw error;
+  }
   return { changed: true, product_id: product.id, slug: product.slug, tag: candidate.release.tag, ...stored };
 }
 

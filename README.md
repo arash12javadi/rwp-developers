@@ -65,7 +65,7 @@ its screen to the React-WP marketplace: you stay the seller (see below).
    new release* still does it at once or by uploading the **ZIP**, with the version equal to `version` in its `manifest.json`. **You choose which
    source rules** (*Which source rules the live version*, default **the latest GitHub release**): the shop offers the newest published
    version of that source, the other source is kept ready and used only until the chosen source has a version of its own. The package is scanned
-   first: a *blocking* finding (no valid manifest, `eval`, a server secret) is never stored; *something to read* (network
+   first: a *blocking* finding (no valid manifest, `eval`, `process.env`, a server secret) is never stored; *something to read* (network
    calls, storage access) is stored but **held back** until you publish it or tick "publish even if the scan finds
    something to read".
 3. Set the **price** (0 = free), optionally how many **days a licence lasts** (empty = lifetime), and set the plugin **On sale**.
