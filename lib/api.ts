@@ -2,6 +2,7 @@ import { describeDbError, getSupabaseClient } from '../../../src/lib/db';
 import type {
   DevLicense, DevOrder, DevProduct, DevRefund, DevRefundResult, DevVersion, ImportResult, ListingOverview, ListingSendResult, MyLicense,
   PaymentSettingsInput, PaymentStatus, StoreCatalog, UploadResult, InboxTicket, InboxThread, BuyerContact, SellerPlugin,
+  DevCoupon, LoyaltyOverview, LoyaltySettings, MyPoints, OrderQuote,
 } from './types';
 
 const ROUTES = '/api/plugins/rwp-developers';
@@ -65,12 +66,42 @@ export const forgetPlatformRef = () => {
   try { window.sessionStorage.removeItem(REF_KEY); } catch { /* storage unavailable */ }
 };
 export const loadStore = () => get<StoreCatalog>('store/catalog');
-export const claimPlugin = (productId: string) => post<{ license_key: string }>('claim', { product_id: productId, platform_ref: platformRef() || undefined });
+export const claimPlugin = (productId: string) =>
+  post<{ license_key: string }>('claim', { product_id: productId, platform_ref: platformRef() || undefined, referral: shopReferral() || undefined });
+
+const SHOP_REF_KEY = 'rwp_shop_ref';
+/**
+ * This shop's referral code (`?ref=CODE` on /store), kept in this browser for 30 days so a visitor can sign up first. Sent with their
+ * orders; it only counts for a buyer who has not paid for anything here before, and only once.
+ */
+export const shopReferral = (): string => {
+  if (typeof window === 'undefined') return '';
+  try {
+    const fromUrl = (new URLSearchParams(window.location.search).get('ref') || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (/^[A-Z2-9]{8}$/.test(fromUrl)) {
+      window.localStorage.setItem(SHOP_REF_KEY, JSON.stringify({ code: fromUrl, at: Date.now() }));
+      return fromUrl;
+    }
+    const kept = JSON.parse(window.localStorage.getItem(SHOP_REF_KEY) || 'null') as { code?: string; at?: number } | null;
+    if (kept?.code && /^[A-Z2-9]{8}$/.test(kept.code) && Number(kept.at) > Date.now() - 30 * 86400000) return kept.code;
+    window.localStorage.removeItem(SHOP_REF_KEY);
+  } catch {
+    /* storage unavailable */
+  }
+  return '';
+};
+/** What an order would cost now, with a coupon and/or points. Writes nothing. */
+export const quoteOrder = (productId: string, coupon: string, usePoints: boolean) =>
+  post<OrderQuote>('checkout/quote', { product_id: productId, coupon, use_points: usePoints });
+export const myPoints = () => get<MyPoints>('my/points');
 /** Back from a gateway that confirms on return: the server reads the payment from the gateway. */
 export const confirmCheckout = (orderId: string, gateway: string, query: Record<string, string>) =>
   post<{ status: string; pending?: boolean }>('checkout/return', { order_id: orderId, gateway, query });
-export const startCheckout = (productId: string, provider: string) =>
-  post<{ url: string }>('checkout/start', { product_id: productId, provider, platform_ref: platformRef() || undefined });
+export const startCheckout = (productId: string, provider: string, extras: { coupon?: string; usePoints?: boolean } = {}) =>
+  post<{ url: string; free?: boolean }>('checkout/start', {
+    product_id: productId, provider, platform_ref: platformRef() || undefined,
+    coupon: extras.coupon || undefined, use_points: extras.usePoints === true, referral: shopReferral() || undefined,
+  });
 export const myLicenses = () => get<{ licenses: MyLicense[] }>('my/licenses').then((answer) => answer.licenses);
 export const downloadMine = (licenseId: string) => post<{ download_url: string; version: string; sha256: string }>('my/download', { license_id: licenseId });
 export const releaseMyDomain = (licenseId: string) => post<{ released: boolean }>('my/release-domain', { license_id: licenseId });
@@ -92,6 +123,14 @@ export const markRefundPaid = (refundId: string, payoutReference: string) =>
 
 /* -------------------------------------------------------------------------------------------- the owner */
 export const adminStatus = () => get<PaymentStatus>('admin/status');
+/** Coupons and loyalty points (20261216). */
+export const listCoupons = () => get<{ coupons: DevCoupon[] }>('admin/coupons').then((answer) => answer.coupons);
+export const saveCoupon = (input: Partial<DevCoupon>) => post<{ coupon: DevCoupon }>('admin/coupons/save', input as Record<string, unknown>);
+export const deleteCoupon = (id: string) => post<{ deleted: boolean; deactivated?: boolean }>('admin/coupons/delete', { id });
+export const loyaltyOverview = () => get<LoyaltyOverview>('admin/loyalty');
+export const saveLoyalty = (input: LoyaltySettings) => post<{ settings: LoyaltySettings }>('admin/loyalty/save', input as unknown as Record<string, unknown>);
+export const adjustPoints = (input: { user_id: string; points: number; note: string; nonce: string }) =>
+  post<{ line: { balance_after: number }; repeat: boolean }>('admin/loyalty/adjust', input);
 
 /* -------------------------------------------------------------- messages from react-wp.com (the shop's inbox) */
 /** `seller`: conversations with buyers of this shop's plugins; `buyer`: with sellers of plugins this account bought. */
@@ -139,11 +178,15 @@ const must = <T>(result: { data: T | null; error: unknown }): T => {
   return (result.data ?? ([] as unknown)) as T;
 };
 
+/** A bundle of plugins the Marketplace sells (rwp-plugin-marketplace): made there, sold through its checkout. Owner only, checked in SQL. */
+export const saveMarketplaceBundle = async (bundle: { slug: string; title: string; price: number; items: string[]; description?: string; category?: string }) =>
+  must<{ id: string; slug: string; title: string; status: string }>(await getSupabaseClient().rpc('rwp_marketplace_owner_save_bundle', { p: bundle }) as { data: { id: string; slug: string; title: string; status: string } | null; error: unknown });
+
 export const listProducts = async () => must<DevProduct[]>(await getSupabaseClient().from('dev_products').select('*').order('created_at', { ascending: false }));
 export const listVersions = async (productId: string) =>
   must<DevVersion[]>(await getSupabaseClient().from('dev_versions').select('*').eq('product_id', productId).order('created_at', { ascending: false }));
 export const listOrders = async () =>
-  must<DevOrder[]>(await getSupabaseClient().from('dev_orders').select('id,product_id,buyer_id,provider,amount,currency,status,created_at,paid_at,refunded_amount,platform_reported_at,platform_error,dev_products(title,slug)').order('created_at', { ascending: false }).limit(200));
+  must<DevOrder[]>(await getSupabaseClient().from('dev_orders').select('id,product_id,buyer_id,provider,amount,currency,status,created_at,paid_at,refunded_amount,platform_reported_at,platform_error,list_price,discount,coupon_code,points_used,points_value,points_earned,parent_order_id,dev_products(title,slug)').order('created_at', { ascending: false }).limit(200));
 export const listLicenses = async () =>
   must<DevLicense[]>(await getSupabaseClient().from('dev_licenses').select('id,product_id,user_id,serial,status,expires_at,domain,created_at,dev_products(title,slug)').order('created_at', { ascending: false }).limit(200));
 

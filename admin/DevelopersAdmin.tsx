@@ -4,6 +4,7 @@ import ProductsAdmin from './ProductsAdmin';
 import SalesAdmin from './SalesAdmin';
 import PaymentsAdmin from './PaymentsAdmin';
 import InboxAdmin from './InboxAdmin';
+import CouponsAdmin from './CouponsAdmin';
 
 // Plugin Check carries the name tables and, when a check runs, the TypeScript compiler, so it is its own chunk.
 const PluginCheckAdmin = lazy(() => import('../check/admin/PluginCheckAdmin'));
@@ -17,5 +18,6 @@ export default function DevelopersAdmin(props: RwpAdminPageProps) {
   if (section === 'sales') return <SalesAdmin />;
   if (section === 'payments') return <PaymentsAdmin />;
   if (section === 'messages') return <InboxAdmin />;
+  if (section === 'coupons') return <CouponsAdmin />;
   return <ProductsAdmin />;
 }

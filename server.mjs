@@ -22,7 +22,9 @@ import {
 import {
   applyGatewayWebhook, checkProductReleases, claimFree, completePaid, confirmReturn, deleteProduct, downloadForBuyer, downloadForKey, importFromRelease, paymentStatus, readPaymentsConfig,
   packageForSite, releaseDomain, saveProduct, savePayments, setVersionStatus, startCheckout, uploadVersion, verifyKey, verifyStoredPackage, MAX_PACKAGE_BYTES,
+  orderExtras, quoteOrder,
 } from './server/store.mjs';
+import { adjustPoints, deleteCoupon, listCoupons, loyaltyOverview, myPoints, saveCoupon, saveLoyalty } from './server/commerce.mjs';
 import {
   buyerContact, cleanRef, emailBuyer, inboxAskSeller, inboxDecide, inboxList, inboxOpen, inboxReply, inboxSellers, inboxThread, pushRevocations,
   reportPendingDeclines, reportPendingPurchases, signedRevocationList,
@@ -140,6 +142,8 @@ const developersServer = {
     'GET store/catalog': async (ctx) => {
       await refreshReleases(ctx, 6000);
       const products = (await rpc(ctx, 'dev_store_catalog', {}, 'anon')) || [];
+      // Whether this shop takes loyalty points, and what one is worth (no balances).
+      const loyalty = await rpc(ctx, 'dev_loyalty_public', {}, 'anon').catch(() => null);
       // Every payment method that is switched on and has its credentials: the built-ins and any a plugin added.
       let methods = [];
       if (ctx.supabase.secretKey) {
@@ -150,20 +154,35 @@ const developersServer = {
             .map((gateway) => ({ id: gateway.id, label: gateway.buyer_label || gateway.label }));
         }
       }
-      return { status: 200, body: { products, methods } };
+      return { status: 200, body: { products, methods, loyalty } };
     },
 
     'POST claim': async (ctx) => {
       const user = await signedIn(ctx);
-      const result = await claimFree(ctx, user, isUuid(ctx.json()?.product_id), { platformRef: cleanRef(ctx.json()?.platform_ref) });
-      return { status: 200, body: { license_key: result.license_key } };
+      const body = ctx.json() || {};
+      const result = await claimFree(ctx, user, isUuid(body.product_id), { platformRef: cleanRef(body.platform_ref), referral: orderExtras(body).referral });
+      return { status: 200, body: { license_key: result.license_key, licenses: result.licenses || [] } };
+    },
+
+    // What an order would cost now: the price or sale price, a coupon (with the reason when it does not apply) and points. Writes nothing.
+    'POST checkout/quote': async (ctx) => {
+      if (rateLimited(ctx, 'quote', 60)) throw tooMany();
+      const body = ctx.json() || {};
+      const user = ctx.bearerToken ? await currentUser(ctx).catch(() => null) : null;
+      return { status: 200, body: await quoteOrder(ctx, user, isUuid(body.product_id), orderExtras(body)), headers: { 'Cache-Control': 'no-store' } };
     },
 
     'POST checkout/start': async (ctx) => {
       const user = await signedIn(ctx);
       const body = ctx.json() || {};
-      const result = await startCheckout(ctx, user, { productId: isUuid(body.product_id), provider: String(body.provider || ''), platformRef: cleanRef(body.platform_ref) });
-      return { status: 200, body: { url: result.url } };
+      const result = await startCheckout(ctx, user, { productId: isUuid(body.product_id), provider: String(body.provider || ''), platformRef: cleanRef(body.platform_ref), ...orderExtras(body) });
+      return { status: 200, body: { url: result.url, free: Boolean(result.free) } };
+    },
+
+    // The signed-in buyer's loyalty points, their history and referral link.
+    'GET my/points': async (ctx) => {
+      const user = await signedIn(ctx);
+      return { status: 200, body: await myPoints(ctx, user), headers: { 'Cache-Control': 'private, no-store' } };
     },
 
     // Back from a gateway that confirms on return (PayPal, or a plugin gateway without a webhook): read the payment from the gateway.
@@ -375,6 +394,32 @@ const developersServer = {
       await requireOwner(ctx);
       const owner = await signedIn(ctx);
       return { status: 200, body: await inboxDecide(ctx, owner, ctx.json() || {}, { refund: (input) => issueRefund(ctx, owner, input) }) };
+    },
+
+    // Coupons and loyalty points (server/commerce.mjs).
+    'GET admin/coupons': async (ctx) => {
+      await requireOwner(ctx);
+      return { status: 200, body: await listCoupons(ctx) };
+    },
+    'POST admin/coupons/save': async (ctx) => {
+      await requireOwner(ctx);
+      return { status: 200, body: await saveCoupon(ctx, ctx.json() || {}) };
+    },
+    'POST admin/coupons/delete': async (ctx) => {
+      await requireOwner(ctx);
+      return { status: 200, body: await deleteCoupon(ctx, ctx.json()?.id) };
+    },
+    'GET admin/loyalty': async (ctx) => {
+      await requireOwner(ctx);
+      return { status: 200, body: await loyaltyOverview(ctx) };
+    },
+    'POST admin/loyalty/save': async (ctx) => {
+      await requireOwner(ctx);
+      return { status: 200, body: await saveLoyalty(ctx, ctx.json() || {}) };
+    },
+    'POST admin/loyalty/adjust': async (ctx) => {
+      await requireOwner(ctx);
+      return { status: 200, body: await adjustPoints(ctx, await signedIn(ctx), ctx.json() || {}) };
     },
 
     'POST admin/payments/save': async (ctx) => {

@@ -125,6 +125,14 @@ Notes and limits:
 - On Vercel a request body is limited to about 4.5 MB, so a larger package cannot be sent this way yet.
 - Re-apply `schema.sql` after updating (new table `dev_listings`; 20261130 adds `dev_listings.backup_consent`).
 
+### Tags (20261220)
+
+Each plugin and bundle takes **up to 5 tags**, set in *Developers → Your plugins → Manage* (for a marketplace plugin, in its Manage dialog). Type one and press Enter (a comma-separated list works too), or pick one already used on your plugins or popular on react-wp.com. Tags are lower-cased, de-duplicated and at most 24 characters; the database refuses a sixth. A listed plugin's changed tags are sent to react-wp.com by themselves, and show there once the listing is approved. Re-apply `schema.sql` after updating (`dev_products.tags`, `dev_listings.sent_tags`), on react-wp.com's Marketplace schema first: an older one ignores the tags.
+
+### Marketplace icon and banner (20261220)
+
+In *Developers → Your plugins → Manage*, **Choose icon / banner from Media library** picks the pictures of the plugin's react-wp.com listing from this site's own Media library, then press **Save**. Only images uploaded to Cloudinary or ImageKit are accepted. A listed plugin's changed images are sent by themselves; removing one clears it there, and a plugin that never had one leaves the listing's pictures alone. Bundles work the same. Keep the image in your library while the listing shows it. Re-apply `schema.sql` after updating (`dev_products.icon_url`, `banner_url`, `dev_listings.sent_images`); react-wp.com needs the updated Marketplace plugin, an older one ignores the images.
+
 ### Your marketplace plugins are listed here too
 
 When the Marketplace plugin is installed on the same Supabase project, every plugin whose author is the site owner (an administrator or super admin) is **mirrored** into *Developers → Your plugins* with a **Marketplace** badge, each time the list opens. **The Marketplace rules them**: title, price, status, version and GitHub release are changed in *Marketplace → Inventory → Manage* and are rewritten here at the next sync; a mirrored plugin cannot be edited, uploaded to, checked or deleted here, and this shop never sells it (the Marketplace does, with its own licences). **Manage** on a mirrored plugin opens the same dialog as *Marketplace → Inventory → Manage* (catalogue details, presentation, release source and token, vetting report, release history) without the marketplace owner's decisions: storefront status (publish, unlist, reject…), approving or rejecting a waiting release, and deleting stay in *Inventory*. Saving there writes to the marketplace and the list here is synced again. With the Marketplace plugin inactive, Manage shows a read-only summary. A plugin of this shop with the same id as one of the owner's marketplace plugins is adopted (the Marketplace wins); one removed from the Marketplace is archived here, never deleted. On a developer's own site, without the Marketplace, nothing is mirrored. Re-apply `schema.sql` after updating (two new columns, `managed_by` and `marketplace_plugin_id`, and the public catalogue and order functions now skip mirrored rows). Plugins created only in this shop are not copied into the Marketplace.
@@ -132,6 +140,37 @@ When the Marketplace plugin is installed on the same Supabase project, every plu
 ### Selling rules (20261203)
 
 Each plugin has its own selling rules, set under **Your plugins → New plugin** and editable later from the plugin's edit panel (the **Selling rules** box). Pick a preset or adjust: **refund** (*automatic* within N days, *on request* within N days, or *no refunds*), **support** and **updates** (none, N days, as long as the licence lasts, or lifetime), a support contact (email or web address), a link to your terms and a short note. Presets: Standard (28 days automatic, the default), Two weeks (14), One week (7), On request (30 days, you decide) and No refunds. A plugin with no rules chosen keeps the standard 28-day behaviour. The rules are shown to buyers on the `/store` cards and in *My purchases*, on a listed plugin's react-wp.com marketplace card, and are enforced: `dev_refund_open` approves automatically only inside the automatic window, sends an *on request* refund to you, and refuses a request on a *no refunds* plugin (you can still refund by hand from Sales). A plugin listed on react-wp.com is resent when its rules change. Re-apply `schema.sql` after updating (new column `dev_products.selling_rules`, `dev_listings.sent_rules`, and updated functions). Rules are validated by `lib/sellingRules.mjs` (a copy lives in the marketplace plugin and a test keeps them identical).
+
+### Bundles, sale prices, coupons and loyalty points (20261216)
+
+- **Bundles (Developers → Your plugins → New bundle).** Tick 2 to 20 of your own plugins, give the bundle an id, a title and a price. It
+  On react-wp.com itself the owner can tick
+  plugins the Marketplace sells instead: that makes a Marketplace bundle (a **draft** at first; standard 28-day terms, lifetime licence, one
+  licence per plugin). It is listed in Your plugins like any Marketplace plugin (badge *Bundle · n plugins*), and its **Manage** opens the
+  same dialog: description, category, price, presentation (icon, banner, long text), the plugins in it, and *Publish* / *Back to draft* /
+  *Unlist*. Publishing needs every plugin in it live. When someone buys it they get one licence per plugin, and each plugin and licence shows
+  on their react-wp.com dashboard → My purchases. One bundle holds one of the two kinds. A shop
+  bundle starts as a draft; put it on sale (Manage → *In the shop: On sale*) once every plugin in it is on sale. A buyer pays once and gets **one
+  licence per plugin**, each signed with your key and lasting the bundle's licence term; each plugin downloads its own current version. A
+  bundle is refunded as one order: a full refund revokes every licence it gave. A plugin in a bundle cannot be deleted. Buyers who already
+  own every plugin in it cannot buy it again.
+- **Send a bundle to the marketplace.** Manage → *Send to React-WP Marketplace*, after each of its plugins has been sent and listed. It is
+  approved by the marketplace owner like a new plugin, and goes back for approval when you change which plugins it holds.
+- **Sale prices.** On any plugin or bundle (Manage → *Sale price*, optional start and end). The shop shows the old price crossed out and
+  charges the sale price.
+- **Coupons (Developers → Coupons & points → Coupons).** A code for a percentage or an amount off, for every product or chosen ones, with an
+  optional lowest price, total uses, uses per buyer (default 1) and dates. The buyer types it under *Have a coupon?* and sees the new
+  total before paying. A coupon that leaves less than $0.50 makes the order free (no payment page). A used coupon cannot be deleted, only
+  switched off.
+- **Loyalty points (Developers → Coupons & points → Points & referrals).** Off until you switch them on. Buyers earn points per $1 paid
+  (default 1), each worth a set amount (default $0.01), and tick *Use my points* at checkout to pay up to a share of an order (default 50%;
+  a card payment keeps at least $0.50). Points are given when the order is paid; points spent on an order that is never paid come back after
+  48 hours; a full refund gives spent points back and takes earned ones back. You can give or take points by hand, with a reason the buyer
+  reads.
+- **Shop referrals.** With referrals on, each signed-in buyer gets a link (`https://your-site/store?ref=CODE`, under *My points* in the
+  shop). Someone new who opens it and pays for their first order earns the referrer the points you set (default 500).
+- Every price is worked out again in the database when the order opens (`dev_quote` / `dev_place_order`); nothing the browser sends
+  about prices is trusted.
 
 ### Refunds
 
@@ -279,6 +318,8 @@ the licence.
 - **A licence check inside a plugin can be removed by a buyer who edits the plugin's code.** The signature stops anyone from
   minting keys; it cannot stop a determined buyer from deleting the check, as with any client-side licensing.
 - The scan is a text check, not proof a plugin is safe or works.
+- Loyalty points and coupons are this shop's own: they are not react-wp.com credit and do not work on other shops.
+- Points, coupons and referrals are in this site's database, and in a whole-site backup (the Developers area).
 - Currency is US dollars. Buying needs an account on the site (the licence belongs to it).
 
 ## For maintainers

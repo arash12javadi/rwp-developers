@@ -29,6 +29,7 @@ export function mirrorRowFrom(plugin) {
     title: String(plugin.title || plugin.slug || '').slice(0, 120) || String(plugin.slug || ''),
     description: String(plugin.description || '').slice(0, 4000),
     category: CATEGORIES.includes(String(plugin.category)) ? String(plugin.category) : 'utility',
+    tags: Array.isArray(plugin.tags) ? plugin.tags.slice(0, 5) : [],
     price: Math.min(100000, Math.max(0, Math.round((Number(plugin.price) || 0) * 100) / 100)),
     status: STATUS[plugin.status] || 'draft',
     current_version: String(plugin.version || ''),
@@ -44,8 +45,22 @@ export function mirrorRowFrom(plugin) {
   };
 }
 
+/**
+ * A marketplace bundle (kind = 'bundle'): the same columns plus `bundle_items`, the shop's own ids of the mirrored plugins in it
+ * (looked up by slug). A bundle has no version and no repository.
+ */
+export function mirrorBundleRowFrom(bundle, idsBySlug) {
+  const ids = (bundle.bundle_items || []).map((slug) => idsBySlug.get(slug)).filter(Boolean);
+  return {
+    ...mirrorRowFrom({ ...bundle, version: '', source_repo: '', source_repo_id: '', source_private: false, source_checked_at: null, source_last_tag: '', source_error: '' }),
+    kind: 'bundle',
+    bundle_items: ids,
+  };
+}
+
 const MIRRORED = Object.keys(mirrorRowFrom({}));
-const same = (row, wanted) => MIRRORED.every((key) => String(row[key] ?? '') === String(wanted[key] ?? ''));
+const MIRRORED_BUNDLE = [...MIRRORED, 'kind', 'bundle_items'];
+const same = (row, wanted, keys = MIRRORED) => keys.every((key) => String(row[key] ?? '') === String(wanted[key] ?? ''));
 
 /**
  * Brings the mirror rows in line with the marketplace. Returns `{ available, created, updated, archived, errors }`;
@@ -64,7 +79,12 @@ export async function syncMarketplaceMirror(ctx) {
     return { ...result, available: false };
   }
 
-  const rows = await select(ctx, 'dev_products?select=id,slug,status,managed_by,marketplace_plugin_id,price,title,description,category,current_version,release_source,source_repo,source_repo_id,source_private,source_checked_at,source_last_tag,source_error', 'service');
+  // Plugins first, then bundles: a bundle points at the shop's ids of the plugins in it.
+  const bundles = plugins.filter((plugin) => plugin.kind === 'bundle');
+  plugins = plugins.filter((plugin) => plugin.kind !== 'bundle');
+
+  const columns = 'id,slug,status,managed_by,marketplace_plugin_id,price,title,description,category,tags,current_version,release_source,source_repo,source_repo_id,source_private,source_checked_at,source_last_tag,source_error,kind,bundle_items';
+  const rows = await select(ctx, `dev_products?select=${columns}`, 'service');
   const bySlug = new Map(rows.map((row) => [row.slug, row]));
   const seen = new Set();
 
@@ -85,6 +105,34 @@ export async function syncMarketplaceMirror(ctx) {
       }
     } catch (error) {
       result.errors.push(`${wanted.slug}: ${error instanceof Error ? error.message : 'could not be mirrored'}`.slice(0, 300));
+    }
+  }
+
+  if (bundles.length) {
+    // The shop's ids of the plugins just mirrored, read again so a plugin created a moment ago counts.
+    const fresh = await select(ctx, 'dev_products?select=id,slug,kind', 'service');
+    const idsBySlug = new Map(fresh.filter((row) => row.kind !== 'bundle').map((row) => [row.slug, row.id]));
+    for (const bundle of bundles) {
+      const wanted = mirrorBundleRowFrom(bundle, idsBySlug);
+      if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(wanted.slug) || !wanted.title) continue;
+      seen.add(wanted.slug);
+      const existing = bySlug.get(wanted.slug);
+      try {
+        // The table allows a bundle only with 2 to 20 plugins; one that cannot be found here is reported, never half-written.
+        if (wanted.bundle_items.length < 2 || wanted.bundle_items.length !== (bundle.bundle_items || []).length) {
+          throw new Error('a plugin in this bundle is not in the shop yet');
+        }
+        if (!existing) {
+          await insert(ctx, 'dev_products', wanted, 'service');
+          result.created += 1;
+        } else if (!same(existing, wanted, MIRRORED_BUNDLE)) {
+          const { slug: _slug, ...patch } = wanted;
+          await update(ctx, 'dev_products', `id=eq.${enc(existing.id)}`, patch, 'service');
+          result.updated += 1;
+        }
+      } catch (error) {
+        result.errors.push(`${wanted.slug}: ${error instanceof Error ? error.message : 'could not be mirrored'}`.slice(0, 300));
+      }
     }
   }
 

@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type ComponentType, type FormEvent } from 'react';
 import { applyFilters } from '../../../src/core/hooks';
 import {
-  adminStatus, deleteProduct, importRelease, listingOverview, listProducts, listVersions, saveProduct, sendListing, setVersionStatus, stopListing,
+  adminStatus, deleteProduct, importRelease, listingOverview, listProducts, listVersions, saveMarketplaceBundle, saveProduct, sendListing, setVersionStatus, stopListing,
   syncMarketplace, uploadVersion, verifyStored,
 } from '../lib/api';
+import PluginTagPicker from '../../../src/components/PluginTagPicker';
+import MediaManager from '../../../src/components/MediaManager';
 import type { DevListing, DevProduct, DevVersion, ImportResult, ListingOverview, UploadResult, VetReportShape } from '../lib/types';
 import { readyToSell } from '../lib/readiness';
 import { normalizeRules, type SellingRules } from '../lib/sellingRules.mjs';
@@ -11,6 +13,91 @@ import SellingRulesEditor from './SellingRulesEditor';
 import styles from '../developers.module.css';
 
 const CATEGORIES = ['utility', 'commerce', 'marketing', 'seo', 'media', 'developer', 'integration'];
+
+/** An ISO moment as a datetime-local value (the owner's own clock), and back. */
+const toLocalInput = (iso?: string | null) => {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+};
+const fromLocalInput = (value: string) => (value ? new Date(value).toISOString() : null);
+
+/** Plugins a bundle may hold: this shop's own plugins (not other bundles, not Marketplace mirrors). */
+const bundleable = (products: DevProduct[], selfId = '') =>
+  products.filter((product) => (product.kind || 'plugin') === 'plugin' && !product.managed_by && product.id !== selfId);
+
+/** The owner's Marketplace plugins that can go in a Marketplace bundle (live and paid); SQL checks the rest. */
+const marketplaceSold = (products: DevProduct[]) => products.filter((product) => product.managed_by === 'marketplace' && (product.kind || 'plugin') === 'plugin' && product.status === 'published' && Number(product.price) > 0);
+
+/** Tick 2 to 20 plugins; their prices add up to what a buyer would pay one by one. */
+function BundlePicker({ products, market = [], value, onChange, disabled, idPrefix }: {
+  products: DevProduct[];
+  market?: DevProduct[];
+  value: string[];
+  onChange: (next: string[]) => void;
+  disabled: boolean;
+  idPrefix: string;
+}) {
+  const all = [...products, ...market];
+  const chosen = all.filter((product) => value.includes(product.id));
+  const total = chosen.reduce((sum, product) => sum + Number(product.price || 0), 0);
+  const fromMarket = market.some((product) => value.includes(product.id));
+  const fromShop = products.some((product) => value.includes(product.id));
+  if (!all.length) return <p className={styles.hint}>Create two or more plugins first: a bundle sells plugins you already have.</p>;
+  const box = (product: DevProduct, blocked: boolean) => (
+    <label key={product.id} className={styles.check} htmlFor={`${idPrefix}-${product.id}`} style={{ display: 'block' }}>
+      <input
+        id={`${idPrefix}-${product.id}`}
+        type="checkbox"
+        checked={value.includes(product.id)}
+        disabled={blocked}
+        onChange={(event) => onChange(event.target.checked ? [...value, product.id] : value.filter((id) => id !== product.id))}
+      />
+      {' '}{product.title} <span className={styles.muted}>({product.slug} · {price(product.price)}{product.status !== 'published' ? ` · ${product.status}` : ''})</span>
+    </label>
+  );
+  return (
+    <fieldset className={styles.rulesBox} disabled={disabled}>
+      <legend className={styles.rulesTitle}>Plugins in this bundle (2 to 20)</legend>
+      {market.length ? <p className={styles.hint}><strong>Sold by the Marketplace</strong> (the bundle is sold there too)</p> : null}
+      {market.map((product) => box(product, fromShop))}
+      {market.length && products.length ? <p className={styles.hint}><strong>Sold by your shop</strong></p> : null}
+      {products.map((product) => box(product, fromMarket))}
+      {market.length && products.length ? <p className={styles.hint}>One bundle holds plugins from one of these two groups, not both.</p> : null}
+      <p className={styles.hint}>
+        {chosen.length} chosen · {price(total)} one by one. The buyer gets one licence for each plugin.
+        The bundle can go on sale only while every plugin in it is on sale.
+      </p>
+    </fieldset>
+  );
+}
+
+/** A lower price, optionally for a window of time. Empty = no sale. */
+function SaleFields({ idPrefix, sale, starts, ends, onSale, onStarts, onEnds, disabled }: {
+  idPrefix: string; sale: string; starts: string; ends: string;
+  onSale: (value: string) => void; onStarts: (value: string) => void; onEnds: (value: string) => void; disabled: boolean;
+}) {
+  return (
+    <div className={styles.row}>
+      <div className={styles.field} style={{ flex: '0 1 150px' }}>
+        <label htmlFor={`${idPrefix}-sale`}>Sale price (USD)</label>
+        <input id={`${idPrefix}-sale`} className={styles.input} type="number" min="0" step="0.01" value={sale} placeholder="No sale" disabled={disabled} onChange={(event) => onSale(event.target.value)} />
+      </div>
+      <div className={styles.field} style={{ flex: '0 1 210px' }}>
+        <label htmlFor={`${idPrefix}-sale-start`}>Sale starts</label>
+        <input id={`${idPrefix}-sale-start`} className={styles.input} type="datetime-local" value={starts} disabled={disabled || !sale} onChange={(event) => onStarts(event.target.value)} />
+      </div>
+      <div className={styles.field} style={{ flex: '0 1 210px' }}>
+        <label htmlFor={`${idPrefix}-sale-end`}>Sale ends</label>
+        <input id={`${idPrefix}-sale-end`} className={styles.input} type="datetime-local" value={ends} disabled={disabled || !sale} onChange={(event) => onEnds(event.target.value)} />
+      </div>
+      <p className={styles.hint} style={{ flex: '1 1 100%' }}>
+        Leave the dates empty for a sale that runs until you clear it. The shop shows the old price crossed out; the order is charged at the sale price.
+      </p>
+    </div>
+  );
+}
 const SIX_HOURS =6 * 60 * 60 * 1000;
 const errorText = (error: unknown, fallback: string) => (error instanceof Error && error.message ? error.message : fallback);
 const when = (value: string | null) => (value ? new Date(value).toLocaleString() : '—');
@@ -231,9 +318,15 @@ function MarketplaceListingPanel({ product, readyToSell }: { product: DevProduct
 
   const listing: DevListing | undefined = overview?.listings.find((row) => row.product_id === product.id);
   const priced = Number(product.price) > 0;
+  const isBundle = product.kind === 'bundle';
+  const listedIds = new Set((overview?.listings || []).filter((row) => row.plugin_id).map((row) => row.product_id));
+  const unlisted = isBundle ? (product.bundle_items || []).filter((id) => !listedIds.has(id)) : [];
   const blockers = [
     overview && !overview.connected ? 'Connect this site to your react-wp.com account first: Plugins → Connect to react-wp.com.' : '',
-    product.status !== 'published' || !product.current_version ? 'Put the plugin on sale in your own shop first (with a published version).' : '',
+    isBundle
+      ? (product.status !== 'published' ? 'Put the bundle on sale in your own shop first.' : '')
+      : (product.status !== 'published' || !product.current_version ? 'Put the plugin on sale in your own shop first (with a published version).' : ''),
+    overview && unlisted.length ? `Send every plugin in this bundle to the marketplace first (${unlisted.length} not listed yet). The bundle is approved like a new plugin, and it lists plugins buyers can already find there.` : '',
     priced && readyToSell === false ? 'Finish Developers → Payments & key: a plugin with a price needs a shop that can take payments.' : '',
   ].filter(Boolean);
 
@@ -273,7 +366,13 @@ function MarketplaceListingPanel({ product, readyToSell }: { product: DevProduct
   return (
     <div style={{ marginTop: 14 }}>
       <h4 className={styles.panelTitle}>React-WP Marketplace</h4>
-      <p className={styles.hint}>
+      {isBundle ? (
+        <p className={styles.hint}>
+          Send this bundle to react-wp.com/plugins. It goes to the marketplace owner for approval like a new plugin; a change to its plugins sends it
+          back for approval. Buy on react-wp.com sends customers to your /store, where your payment accounts take the money and your key signs one licence per plugin.
+        </p>
+      ) : null}
+      <p className={styles.hint} hidden={isBundle}>
         List this plugin on react-wp.com/plugins. The marketplace owner approves it once; after that every new version you publish here, and every
         price change, is sent and goes live after react-wp.com&apos;s own scan. You stay the seller: {priced
           ? 'Buy on react-wp.com sends customers to your /store, where your own payment accounts take the money and your key signs their licence.'
@@ -323,10 +422,18 @@ function MarketplaceListingPanel({ product, readyToSell }: { product: DevProduct
 }
 
 /** One plugin: its details, its GitHub link, and its versions. */
-function ProductPanel({ product, onChanged, onDeleted, onClose }: { product: DevProduct; onChanged: () => void; onDeleted: () => void; onClose: () => void }) {
+function ProductPanel({ product, products, onChanged, onDeleted, onClose }: { product: DevProduct; products: DevProduct[]; onChanged: () => void; onDeleted: () => void; onClose: () => void }) {
+  const isBundle = product.kind === 'bundle';
+  const [items, setItems] = useState<string[]>(product.bundle_items || []);
+  const [sale, setSale] = useState(product.sale_price === null || product.sale_price === undefined ? '' : String(product.sale_price));
+  const [saleStarts, setSaleStarts] = useState(toLocalInput(product.sale_starts_at));
+  const [saleEnds, setSaleEnds] = useState(toLocalInput(product.sale_ends_at));
   const [title, setTitle] = useState(product.title);
   const [description, setDescription] = useState(product.description);
   const [category, setCategory] = useState(product.category);
+  const [tags, setTags] = useState<string[]>(product.tags || []);
+  const [images, setImages] = useState({ icon_url: product.icon_url || '', banner_url: product.banner_url || '' });
+  const [picking, setPicking] = useState<'icon_url' | 'banner_url' | null>(null);
   const [amount, setAmount] = useState(String(product.price));
   const [days, setDays] = useState(product.license_days ? String(product.license_days) : '');
   const [status, setStatus] = useState(product.status);
@@ -346,7 +453,16 @@ function ProductPanel({ product, onChanged, onDeleted, onClose }: { product: Dev
     setError('');
     setMessage('');
     try {
-      await saveProduct({ id: product.id, title, description, category, price: Number(amount), license_days: days.trim() ? Number(days) : null, status, release_source: releaseSource, selling_rules: rules });
+      await saveProduct({
+        // Only a changed image is sent, so saving works on a database that has not run the newest schema yet.
+        ...(images.icon_url !== (product.icon_url || '') ? { icon_url: images.icon_url } : {}),
+        ...(images.banner_url !== (product.banner_url || '') ? { banner_url: images.banner_url } : {}),
+        id: product.id, title, description, category, tags, price: Number(amount), license_days: days.trim() ? Number(days) : null, status, selling_rules: rules,
+        ...(isBundle ? { bundle_items: items } : { release_source: releaseSource }),
+        sale_price: sale.trim() ? Number(sale) : null,
+        sale_starts_at: sale.trim() ? fromLocalInput(saleStarts) : null,
+        sale_ends_at: sale.trim() ? fromLocalInput(saleEnds) : null,
+      });
       setMessage('Saved.');
       onChanged();
     } catch (saveError) {
@@ -414,7 +530,7 @@ function ProductPanel({ product, onChanged, onDeleted, onClose }: { product: Dev
 
   return (
     <div className={styles.panel}>
-      <h3 className={styles.panelTitle}>{product.title} <span className={styles.muted}>({product.slug})</span></h3>
+      <h3 className={styles.panelTitle}>{product.title} <span className={styles.muted}>({product.slug})</span>{isBundle ? <> <span className={styles.badge}>Bundle</span></> : null}</h3>
       {error && <p className={styles.error} role="alert">{error}</p>}
       {message && <p className={styles.notice} role="status">{message}</p>}
       <form onSubmit={save}>
@@ -437,13 +553,13 @@ function ProductPanel({ product, onChanged, onDeleted, onClose }: { product: Dev
             <label htmlFor={`d-${product.id}`}>Licence lasts (days)</label>
             <input id={`d-${product.id}`} className={styles.input} type="number" min="1" max="3650" value={days} placeholder="Lifetime" disabled={busy !== ''} onChange={(event) => setDays(event.target.value)} />
           </div>
-          <div className={styles.field} style={{ flex: '0 1 200px' }}>
+          {!isBundle && <div className={styles.field} style={{ flex: '0 1 200px' }}>
             <label htmlFor={`r-${product.id}`}>Which source rules the live version</label>
             <select id={`r-${product.id}`} className={styles.select} value={releaseSource} disabled={busy !== ''} onChange={(event) => setReleaseSource(event.target.value === 'zip' ? 'zip' : 'github')}>
               <option value="github">Latest GitHub release (default)</option>
               <option value="zip">Newest uploaded ZIP</option>
             </select>
-          </div>
+          </div>}
           <div className={styles.field} style={{ flex: '0 1 150px' }}>
             <label htmlFor={`s-${product.id}`}>In the shop</label>
             <select id={`s-${product.id}`} className={styles.select} value={status} disabled={busy !== ''} onChange={(event) => setStatus(event.target.value as DevProduct['status'])}>
@@ -460,12 +576,36 @@ function ProductPanel({ product, onChanged, onDeleted, onClose }: { product: Dev
             plugin (price 0) needs nothing.
           </p>
         )}
+        <SaleFields idPrefix={`sale-${product.id}`} sale={sale} starts={saleStarts} ends={saleEnds} onSale={setSale} onStarts={setSaleStarts} onEnds={setSaleEnds} disabled={busy !== ''} />
+        {isBundle ? <BundlePicker products={bundleable(products, product.id)} value={items} onChange={setItems} disabled={busy !== ''} idPrefix={`b-${product.id}`} /> : null}
         <div className={styles.field}>
           <label htmlFor={`x-${product.id}`}>Description</label>
           <textarea id={`x-${product.id}`} className={styles.textarea} rows={3} value={description} disabled={busy !== ''} onChange={(event) => setDescription(event.target.value)} />
         </div>
+        <PluginTagPicker idPrefix={`tags-${product.id}`} value={tags} onChange={setTags} disabled={busy !== ''} available={products.flatMap((entry) => entry.tags || [])} />
+        <div className={styles.row}>
+          {(['icon_url', 'banner_url'] as const).map((key) => {
+            const label = key === 'icon_url' ? 'icon' : 'banner';
+            return (
+              <div key={key} className={styles.field}>
+                <span>Marketplace {label} ({key === 'icon_url' ? 'square' : 'wide'})</span>
+                {images[key] && <img src={images[key]} alt={`Chosen ${label}`} style={{ maxWidth: key === 'icon_url' ? 64 : 240, maxHeight: 90, objectFit: 'cover', borderRadius: 8 }} />}
+                <button type="button" className={styles.button} disabled={busy !== ''} onClick={() => setPicking(key)}>Choose {label} from Media library</button>
+                {images[key] && <button type="button" className={styles.button} disabled={busy !== ''} onClick={() => setImages((current) => ({ ...current, [key]: '' }))}>Remove {label}</button>}
+              </div>
+            );
+          })}
+        </div>
+        {picking && (
+          <MediaManager
+            heading={picking === 'icon_url' ? 'Choose an icon' : 'Choose a banner'}
+            onClose={() => setPicking(null)}
+            onSelect={(item) => { setImages((current) => ({ ...current, [picking]: item.url })); setPicking(null); }}
+          />
+        )}
         <SellingRulesEditor value={rules} onChange={setRules} disabled={busy !== ''} />
-        <p className={styles.hint}>
+        <p className={styles.hint} hidden={!isBundle}>A bundle has no versions of its own: buyers download each plugin&apos;s current version with its own licence.</p>
+        <p className={styles.hint} hidden={isBundle}>
           {product.current_version ? `The shop offers version ${product.current_version}.` : 'No version is published yet, so this plugin cannot be put on sale.'}
           {' '}The shop offers the newest published version of the source you choose; until that source has a version, the other one is offered.
           {' '}The id <code>{product.slug}</code> cannot change: licence keys are issued for it.
@@ -473,7 +613,7 @@ function ProductPanel({ product, onChanged, onDeleted, onClose }: { product: Dev
         <button type="submit" className={styles.button} disabled={busy !== ''}>{busy === 'save' ? 'Saving…' : 'Save'}</button>
       </form>
 
-      {product.source_repo && (
+      {product.source_repo && !isBundle && (
         <div style={{ marginTop: 14 }}>
           <h4 className={styles.panelTitle}>GitHub release</h4>
           <p className={styles.hint}>
@@ -497,7 +637,7 @@ function ProductPanel({ product, onChanged, onDeleted, onClose }: { product: Dev
         </div>
       )}
 
-      <div style={{ marginTop: 14 }}><VersionsPanel product={product} onChanged={onChanged} /></div>
+      {!isBundle && <div style={{ marginTop: 14 }}><VersionsPanel product={product} onChanged={onChanged} /></div>}
 
       <MarketplaceListingPanel product={product} readyToSell={readyToSell} />
 
@@ -509,9 +649,11 @@ function ProductPanel({ product, onChanged, onDeleted, onClose }: { product: Dev
             <button type="button" className={`${styles.button} ${styles.ghost}`} onClick={() => setConfirm(false)}>Keep it</button>
           </div>
         ) : (
-          <button type="button" className={`${styles.button} ${styles.danger}`} onClick={() => setConfirm(true)}>Delete this plugin…</button>
+          <button type="button" className={`${styles.button} ${styles.danger}`} onClick={() => setConfirm(true)}>Delete this {isBundle ? 'bundle' : 'plugin'}…</button>
         )}
-        <p className={styles.hint}>A plugin that has been ordered cannot be deleted (its licences must be kept): archive it instead.</p>
+        <p className={styles.hint}>
+          {isBundle ? 'A bundle that has been ordered cannot be deleted: archive it instead.' : 'A plugin that has been ordered, or that is in a bundle, cannot be deleted: archive it (or take it out of the bundle) instead.'}
+        </p>
       </div>
     </div>
   );
@@ -521,7 +663,10 @@ function ProductPanel({ product, onChanged, onDeleted, onClose }: { product: Dev
 export default function ProductsAdmin() {
   const [products, setProducts] = useState<DevProduct[] | null>(null);
   const [openId, setOpenId] = useState('');
-  const [mode, setMode] = useState<'' | 'new' | 'github'>('');
+  const [mode, setMode] = useState<'' | 'new' | 'github' | 'bundle'>('');
+  const [bundleItems, setBundleItems] = useState<string[]>([]);
+  const [bundlePrice, setBundlePrice] = useState('');
+  const [bundleText, setBundleText] = useState('');
   const [slug, setSlug] = useState('');
   const [newRules, setNewRules] = useState<SellingRules>(() => normalizeRules({}));
   const [title, setTitle] = useState('');
@@ -571,6 +716,47 @@ export default function ProductsAdmin() {
     }
   };
 
+  const createBundle = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const market = marketplaceSold(products || []).filter((entry) => bundleItems.includes(entry.id));
+      if (market.length) {
+        const bundle = await saveMarketplaceBundle({ slug: slug.trim().toLowerCase(), title: title.trim(), price: Number(bundlePrice), items: market.map((entry) => entry.slug), description: bundleText.trim() });
+        setSlug('');
+        setTitle('');
+        setBundlePrice('');
+        setBundleText('');
+        setBundleItems([]);
+        setMode('');
+        setMessage(`“${bundle.title}” was created as a draft in the Marketplace. Write its description and details in Manage, then publish it.`);
+        // The new bundle is mirrored into this list at once and its Manage dialog opens, so it can be finished right away.
+        await syncMarketplace().catch(() => undefined);
+        const list = await listProducts();
+        setProducts(list);
+        const mine = list.find((entry) => entry.marketplace_plugin_id === bundle.id);
+        if (mine) setOpenId(mine.id);
+        return;
+      }
+      const { product } = await saveProduct({ kind: 'bundle', slug: slug.trim().toLowerCase(), title: title.trim(), price: Number(bundlePrice), bundle_items: bundleItems, selling_rules: newRules });
+      setSlug('');
+      setTitle('');
+      setBundlePrice('');
+      setBundleItems([]);
+      setNewRules(normalizeRules({}));
+      setMode('');
+      setMessage(`“${product.title}” was created as a draft bundle. Put it on sale with Manage, then send it to the marketplace if you like.`);
+      load();
+      setOpenId(product.id);
+    } catch (createError) {
+      setError(errorText(createError, 'Could not create the bundle.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const fromGithub = async (event: FormEvent) => {
     event.preventDefault();
     setBusy(true);
@@ -606,7 +792,40 @@ export default function ProductsAdmin() {
       <div className={styles.row}>
         <button type="button" className={mode === 'new' ? styles.button : `${styles.button} ${styles.ghost}`} onClick={() => setMode(mode === 'new' ? '' : 'new')}>New plugin</button>
         <button type="button" className={mode === 'github' ? styles.button : `${styles.button} ${styles.ghost}`} onClick={() => setMode(mode === 'github' ? '' : 'github')}>Import from a GitHub release</button>
+        <button type="button" className={mode === 'bundle' ? styles.button : `${styles.button} ${styles.ghost}`} onClick={() => setMode(mode === 'bundle' ? '' : 'bundle')}>New bundle</button>
       </div>
+
+      {mode === 'bundle' && (
+        <form className={styles.panel} onSubmit={createBundle}>
+          <div className={styles.row}>
+            <div className={styles.field}>
+              <label htmlFor="bundle-slug">Bundle id</label>
+              <input id="bundle-slug" className={styles.input} value={slug} required spellCheck={false} placeholder="my-starter-pack" disabled={busy} onChange={(event) => setSlug(event.target.value)} />
+            </div>
+            <div className={styles.field}>
+              <label htmlFor="bundle-title">Title</label>
+              <input id="bundle-title" className={styles.input} value={title} required disabled={busy} onChange={(event) => setTitle(event.target.value)} />
+            </div>
+            <div className={styles.field} style={{ flex: '0 1 150px' }}>
+              <label htmlFor="bundle-price">Price (USD)</label>
+              <input id="bundle-price" className={styles.input} type="number" min="0.5" step="0.01" value={bundlePrice} required disabled={busy} onChange={(event) => setBundlePrice(event.target.value)} />
+            </div>
+          </div>
+          <BundlePicker products={bundleable(products || [])} market={marketplaceSold(products || [])} value={bundleItems} onChange={setBundleItems} disabled={busy} idPrefix="new-bundle" />
+          {marketplaceSold(products || []).some((entry) => bundleItems.includes(entry.id)) ? (
+            <div className={styles.field}>
+              <label htmlFor="bundle-text">Description (you can change it later in Manage)</label>
+              <textarea id="bundle-text" className={styles.input} rows={3} maxLength={4000} value={bundleText} disabled={busy} onChange={(event) => setBundleText(event.target.value)} />
+            </div>
+          ) : null}
+          <p className={styles.hint}>The id is the bundle&apos;s address in your shop and on the marketplace; it cannot be changed later.</p>
+          {marketplaceSold(products || []).some((entry) => bundleItems.includes(entry.id))
+            ? <p className={styles.hint}>A Marketplace bundle is created as a draft. In Manage you write its description, change its price and publish it; buyers get a lifetime licence for every plugin in it, with the Marketplace&apos;s standard 28-day terms.</p>
+            : <SellingRulesEditor value={newRules} onChange={setNewRules} disabled={busy} />}
+          <button type="submit" className={styles.button} disabled={busy || bundleItems.length < 2}>{busy ? 'Creating…' : 'Create bundle'}</button>
+          {bundleItems.length < 2 ? <p className={styles.hint} role="status">Tick at least 2 plugins to turn on Create bundle.</p> : null}
+        </form>
+      )}
 
       {mode === 'new' && (
         <form className={styles.panel} onSubmit={create}>
@@ -655,9 +874,9 @@ export default function ProductsAdmin() {
               <tbody>
                 {products.map((product) => (
                   <tr key={product.id}>
-                    <td><strong>{product.title}</strong>{product.managed_by === 'marketplace' && <> <span className={styles.badge}>Marketplace</span></>}<br /><span className={styles.muted}>{product.slug}{product.source_repo ? ` · ${product.source_repo}` : ''}</span></td>
-                    <td>{price(product.price)}</td>
-                    <td>{product.current_version || '—'}</td>
+                    <td><strong>{product.title}</strong>{product.managed_by === 'marketplace' && <> <span className={styles.badge}>Marketplace</span></>}{product.kind === 'bundle' && <> <span className={styles.badge}>Bundle · {product.bundle_items?.length || 0} plugins</span></>}<br /><span className={styles.muted}>{product.slug}{product.source_repo ? ` · ${product.source_repo}` : ''}</span></td>
+                    <td>{product.sale_price !== null && product.sale_price !== undefined ? <><s>{price(product.price)}</s> {price(product.sale_price)}</> : price(product.price)}</td>
+                    <td>{product.kind === 'bundle' ? '—' : (product.current_version || '—')}</td>
                     <td><span className={`${styles.badge} ${styles[product.status]}`}>{product.status === 'published' ? (product.managed_by === 'marketplace' ? 'live (marketplace)' : 'on sale') : product.status}</span></td>
                     <td><button type="button" className={`${styles.button} ${styles.ghost}`} onClick={() => setOpenId(openId === product.id ? '' : product.id)}>{openId === product.id ? 'Close' : 'Manage'}</button></td>
                   </tr>
@@ -668,7 +887,7 @@ export default function ProductsAdmin() {
         </div>
       )}
 
-      {open && <ProductPanel key={open.id} product={open} onChanged={load} onClose={() => setOpenId('')} onDeleted={() => { setOpenId(''); setMessage('The plugin was deleted.'); load(); }} />}
+      {open && <ProductPanel key={open.id} product={open} products={products || []} onChanged={load} onClose={() => setOpenId('')} onDeleted={() => { setOpenId(''); setMessage('The plugin was deleted.'); load(); }} />}
     </div>
   );
 }

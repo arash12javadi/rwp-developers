@@ -8,6 +8,10 @@ export interface DevProduct {
   title: string;
   description: string;
   category: string;
+  tags?: string[];
+  /** The listing's images on react-wp.com, from this site's Media library ('' = none). */
+  icon_url?: string;
+  banner_url?: string;
   price: number;
   license_days: number | null;
   /** Refund, support and updates terms; empty until the developer chooses (then the standard 28-day rules apply). */
@@ -26,6 +30,13 @@ export interface DevProduct {
   managed_by?: '' | 'marketplace';
   /** The marketplace listing a mirror row copies (null on a plugin of this shop). */
   marketplace_plugin_id?: string | null;
+  /** 'bundle' (20261216): sells `bundle_items` (2 to 20 of this shop's plugins) at one price, one licence per plugin. */
+  kind?: 'plugin' | 'bundle';
+  bundle_items?: string[];
+  /** A sale: a lower price, optionally between two moments (null = open). */
+  sale_price?: number | null;
+  sale_starts_at?: string | null;
+  sale_ends_at?: string | null;
   created_at: string;
 }
 
@@ -82,6 +93,14 @@ export interface DevOrder {
   /** When the sale was recorded on the buyer's react-wp.com account, and the last error doing so. */
   platform_reported_at?: string | null;
   platform_error?: string;
+  /** What paid it besides money (20261216): the coupon and its discount, loyalty points and their value; a bundle's plugin names its bundle order. */
+  list_price?: number | null;
+  discount?: number;
+  coupon_code?: string;
+  points_used?: number;
+  points_value?: number;
+  points_earned?: number;
+  parent_order_id?: string | null;
   dev_products?: { title: string; slug: string } | null;
 }
 
@@ -110,8 +129,80 @@ export interface StoreProduct {
   changelog: string;
   size: number;
   updated_at: string;
+  kind?: 'plugin' | 'bundle';
+  /** A running sale: its price and when it ends (null = no end). */
+  sale_price?: number | null;
+  sale_ends_at?: string | null;
+  /** A bundle's plugins, and what they cost one by one. */
+  items?: Array<{ id: string; slug: string; title: string; price: number }>;
+  items_value?: number;
 }
-export interface StoreCatalog { products: StoreProduct[]; methods: Array<{ id: 'stripe' | 'nowpayments'; label: string }> }
+/** Whether the shop takes loyalty points, and what one is worth. */
+export interface LoyaltySettings {
+  enabled: boolean;
+  earn_rate: number;
+  point_value: number;
+  max_percent: number;
+  referral_enabled: boolean;
+  referral_points: number;
+}
+export interface StoreCatalog { products: StoreProduct[]; methods: Array<{ id: 'stripe' | 'nowpayments'; label: string }>; loyalty?: LoyaltySettings | null }
+
+/** What one order would cost now (POST checkout/quote). */
+export interface OrderQuote {
+  list_price: number;
+  price: number;
+  on_sale: boolean;
+  coupon_code: string;
+  coupon_error: string;
+  discount: number;
+  points_available: number;
+  points_used: number;
+  points_value: number;
+  points_note: string;
+  point_value: number;
+  loyalty: boolean;
+  amount: number;
+  points_to_earn: number;
+}
+
+export interface PointsLine { id?: string; user_id?: string; name?: string; points: number; balance_after: number; kind: 'earn' | 'redeem' | 'release' | 'reverse' | 'referral' | 'adjust'; note: string; created_at: string }
+export interface MyPoints {
+  settings: LoyaltySettings;
+  balance: number;
+  earned: number;
+  spent: number;
+  worth: number;
+  ledger: PointsLine[];
+  referral: { code: string; link: string; pending: number; credited: number } | null;
+}
+
+export interface DevCoupon {
+  id: string;
+  code: string;
+  kind: 'percent' | 'fixed';
+  amount: number;
+  product_ids: string[];
+  min_total: number;
+  max_uses: number | null;
+  per_user_limit: number;
+  starts_at: string | null;
+  ends_at: string | null;
+  active: boolean;
+  note: string;
+  uses?: number;
+  discount_given?: number;
+  created_at?: string;
+}
+
+export interface LoyaltyOverview {
+  settings: LoyaltySettings;
+  totals: { outstanding: number; outstanding_value: number; earned: number; spent: number };
+  accounts: Array<{ user_id: string; name: string; balance: number; earned: number; spent: number; updated_at: string }>;
+  ledger: PointsLine[];
+  referrals: Array<{ referred_id: string; referrer_id: string; referred_name: string; referrer_name: string; status: 'pending' | 'credited' | 'refused'; points: number; reason: string; created_at: string }>;
+  buyers: Array<{ id: string; name: string }>;
+}
 
 export interface MyLicense {
   id: string;
@@ -133,6 +224,12 @@ export interface MyLicense {
   paid_at: string | null;
   /** The plugin's selling rules, which decide the refund window shown to the buyer. */
   selling_rules?: Partial<SellingRules>;
+  /** A licence from a bundle: the bundle it came with (its order is the one paid for and refunded). */
+  bundle?: { slug: string; title: string } | null;
+  discount?: number;
+  coupon_code?: string;
+  points_used?: number;
+  points_value?: number;
 }
 
 /** requested -> approved | declined (final) | cancelled; approved -> processing -> refunded (or back to approved with the error). */

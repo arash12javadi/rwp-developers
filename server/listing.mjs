@@ -22,7 +22,7 @@ import { assertReadyToSell, readPaymentsConfig } from './store.mjs';
 import { canonicalRules, normalizeRules } from '../lib/sellingRules.mjs';
 
 const enc = encodeURIComponent;
-const LISTING_COLUMNS = 'product_id,requested,sent_version,sent_price,sent_repo,status,message,error,plugin_id,sent_at,checked_at,open_complaints,backup_consent,sent_rules';
+const LISTING_COLUMNS = 'product_id,requested,sent_version,sent_price,sent_repo,status,message,error,plugin_id,sent_at,checked_at,open_complaints,backup_consent,sent_rules,sent_items,sent_tags,sent_images';
 
 /**
  * The repository react-wp.com may follow for a plugin's releases: a free plugin's public GitHub repository (owner/name), else ''.
@@ -90,10 +90,21 @@ export async function listingOverview(ctx, { io = linkIo(ctx), refresh = false, 
  * Sends one plugin to the marketplace: its price, ready payment methods and licence public key, and its package when react-wp.com
  * does not have the version this shop offers yet. Throws a sentence the owner can act on.
  */
+/** What `sent_images` records: both addresses, or '' when the product has none. */
+const imagesKey = (product) => (product.icon_url || product.banner_url ? `${product.icon_url || ''} ${product.banner_url || ''}` : '');
+
+/** Sent when the product has images, or to clear ones sent before; otherwise react-wp.com's own stay. */
+function appendImages(form, product, listing) {
+  const [icon = '', banner = ''] = String(listing?.sent_images || '').split(' ');
+  if (product.icon_url || icon) form.append('icon_url', product.icon_url || '');
+  if (product.banner_url || banner) form.append('banner_url', product.banner_url || '');
+}
+
 export async function sendToMarketplace(ctx, { productId, backupConsent = false, io = linkIo(ctx), fetchImpl } = {}) {
-  const product = (await select(ctx, `dev_products?id=eq.${enc(productId)}&select=id,slug,title,price,status,category,current_version,managed_by,source_repo,source_private,selling_rules`, 'service'))[0];
+  const product = (await select(ctx, `dev_products?id=eq.${enc(productId)}&select=id,slug,title,description,tags,price,status,category,current_version,managed_by,source_repo,source_private,selling_rules,kind,bundle_items,icon_url,banner_url`, 'service'))[0];
   if (!product) throw new HttpError(404, 'That plugin does not exist.');
   if (product.managed_by) throw new HttpError(409, 'This plugin is already managed by the Marketplace.');
+  if (product.kind === 'bundle') return sendBundle(ctx, { product, io, fetchImpl });
   const repo = followedRepo(product);
   if (product.status !== 'published' || !product.current_version) {
     throw new HttpError(409, 'Put the plugin on sale in your own shop first (with a published version); then send it to the React-WP marketplace.');
@@ -114,6 +125,9 @@ export async function sendToMarketplace(ctx, { productId, backupConsent = false,
   form.append('payment_methods', methods.join(','));
   form.append('license_public_key', String(settings?.license_public_key || ''));
   form.append('category', String(product.category || ''));
+  // Sent when there are tags, or to clear ones sent before; a shop without tags leaves react-wp.com's alone.
+  if (product.tags?.length || listing?.sent_tags) form.append('tags', (product.tags || []).join(','));
+  appendImages(form, product, listing);
   // The terms this plugin is sold under (refund, support, updates), shown on its marketplace card. Public by nature; no secrets.
   form.append('selling_rules', JSON.stringify(normalizeRules(product.selling_rules)));
   // react-wp.com links this repository to the listing and looks for new releases there itself (free, public repositories only).
@@ -146,6 +160,8 @@ export async function sendToMarketplace(ctx, { productId, backupConsent = false,
     sent_price: price,
     sent_repo: repo,
     sent_rules: canonicalRules(product.selling_rules),
+    sent_tags: (product.tags || []).join(','),
+    sent_images: imagesKey(product),
     status: String(body.listing?.status || (body.verdict === 'rejected' ? 'rejected' : '')),
     message,
     error: '',
@@ -157,6 +173,67 @@ export async function sendToMarketplace(ctx, { productId, backupConsent = false,
   return { listing: await readListing(ctx, product.id), verdict: String(body.verdict || ''), message, sent_package: sendPackage };
 }
 
+/** The slugs of a bundle's plugins, in the bundle's order. */
+async function bundleSlugs(ctx, product) {
+  const ids = (product.bundle_items || []).map(String);
+  if (!ids.length) return [];
+  const rows = await select(ctx, `dev_products?id=in.(${ids.map(enc).join(',')})&select=id,slug,title`, 'service');
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  return ids.map((id) => byId.get(id)).filter(Boolean);
+}
+
+/**
+ * Sends a bundle (20261216): no package, only which of this shop's plugins it holds, its title, description, price and terms. Each
+ * plugin in it has to be on react-wp.com already (sent from here). It waits for the marketplace owner's review like a new plugin, and
+ * goes back to review when its plugins change.
+ */
+async function sendBundle(ctx, { product, io, fetchImpl }) {
+  if (product.status !== 'published') throw new HttpError(409, 'Put the bundle on sale in your own shop first; then send it to the React-WP marketplace.');
+  const price = Number(product.price) || 0;
+  if (!(price > 0)) throw new HttpError(409, 'A bundle needs a price.');
+  await assertReadyToSell(ctx);
+  const items = await bundleSlugs(ctx, product);
+  if (items.length < 2) throw new HttpError(409, 'A bundle needs at least two of your plugins.');
+  const listed = new Set((await select(ctx, `dev_listings?product_id=in.(${items.map((item) => enc(item.id)).join(',')})&plugin_id=not.is.null&select=product_id`, 'service')).map((row) => row.product_id));
+  const missing = items.filter((item) => !listed.has(item.id));
+  if (missing.length) throw new HttpError(409, `Send these plugins to the React-WP marketplace first: ${missing.map((item) => item.title).join(', ')}. A bundle there can only hold plugins that are listed there.`);
+  const methods = (await gatewayChecks({ config: await readPaymentsConfig(ctx), present: await storedSecretNames(ctx) }))
+    .filter((gateway) => gateway.ready).map((gateway) => gateway.id);
+  const settings = (await select(ctx, 'dev_settings?id=eq.true&select=license_public_key', 'service'))[0];
+  const listing = await readListing(ctx, product.id);
+  const form = new FormData();
+  form.append('kind', 'bundle');
+  form.append('slug', product.slug);
+  form.append('title', String(product.title || ''));
+  form.append('description', String(product.description || ''));
+  form.append('bundle_items', items.map((item) => item.slug).join(','));
+  form.append('price', String(price));
+  form.append('payment_methods', methods.join(','));
+  form.append('license_public_key', String(settings?.license_public_key || ''));
+  form.append('category', String(product.category || ''));
+  // Sent when there are tags, or to clear ones sent before; a shop without tags leaves react-wp.com's alone.
+  if (product.tags?.length || listing?.sent_tags) form.append('tags', (product.tags || []).join(','));
+  form.append('selling_rules', JSON.stringify(normalizeRules(product.selling_rules)));
+  appendImages(form, product, listing);
+  let answer;
+  try {
+    answer = await platformRequest({ io, path: 'developer/submit', method: 'POST', body: form, ...(fetchImpl ? { fetchImpl } : {}) });
+  } catch (error) {
+    await saveListing(ctx, product.id, { requested: true, error: error instanceof Error ? error.message.slice(0, 1000) : 'The request failed.' }).catch(() => {});
+    throw asHttp(error);
+  }
+  const body = answer.body || {};
+  const now = new Date().toISOString();
+  const message = String(body.error_for_publisher || body.reason || '').slice(0, 2000);
+  await saveListing(ctx, product.id, {
+    requested: true, sent_version: '', sent_price: price, sent_repo: '', sent_rules: canonicalRules(product.selling_rules), sent_tags: (product.tags || []).join(','), sent_images: imagesKey(product),
+    sent_items: items.map((item) => item.slug).join(','),
+    status: String(body.listing?.status || ''), message, error: '', plugin_id: body.listing?.plugin_id || listing?.plugin_id || null,
+    sent_at: now, checked_at: now,
+  });
+  return { listing: await readListing(ctx, product.id), verdict: String(body.verdict || ''), message, sent_package: false };
+}
+
 /**
  * After a change in this shop: sends the plugin again when it was sent before, is still requested, and react-wp.com has an
  * older version or another price. Never throws: a failure is stored for the owner to read, and the change here stands.
@@ -166,14 +243,27 @@ export async function autoSendListing(ctx, productId, { io, fetchImpl } = {}) {
     if (!productId) return { sent: false };
     const listing = await readListing(ctx, productId);
     if (!listing?.requested) return { sent: false };
-    const product = (await select(ctx, `dev_products?id=eq.${enc(productId)}&select=price,status,current_version,source_repo,source_private,selling_rules`, 'service'))[0];
+    const product = (await select(ctx, `dev_products?id=eq.${enc(productId)}&select=price,status,current_version,source_repo,source_private,selling_rules,kind,bundle_items,tags,icon_url,banner_url`, 'service'))[0];
+    if (product?.kind === 'bundle') {
+      // A bundle has no version: it is sent again when its price, terms or plugins change.
+      if (product.status !== 'published') return { sent: false };
+      const items = (await bundleSlugs(ctx, product)).map((item) => item.slug).join(',');
+      const same = Number(listing.sent_price) === Number(product.price) && items === String(listing.sent_items || '')
+        && canonicalRules(product.selling_rules) === (listing.sent_rules || canonicalRules(undefined))
+        && (product.tags || []).join(',') === String(listing.sent_tags || '')
+        && imagesKey(product) === String(listing.sent_images || '');
+      if (same) return { sent: false };
+      await sendToMarketplace(ctx, { productId, ...(io ? { io } : {}), ...(fetchImpl ? { fetchImpl } : {}) });
+      return { sent: true };
+    }
     if (!product || product.status !== 'published' || !product.current_version) return { sent: false };
     const priceChanged = listing.sent_price === null || Number(listing.sent_price) !== Number(product.price);
     // A repository react-wp.com does not know yet (a listing sent before repositories were sent, or a plugin linked since).
     const repoChanged = followedRepo(product) !== String(listing.sent_repo || '');
     // Changed selling rules go too. A listing sent before rules existed has none recorded, which counts as the standard rules.
     const rulesChanged = canonicalRules(product.selling_rules) !== (listing.sent_rules || canonicalRules(undefined));
-    if (listing.sent_version === product.current_version && !priceChanged && !repoChanged && !rulesChanged) return { sent: false };
+    const tagsChanged = (product.tags || []).join(',') !== String(listing.sent_tags || '');
+    if (listing.sent_version === product.current_version && !priceChanged && !repoChanged && !rulesChanged && !tagsChanged && imagesKey(product) === String(listing.sent_images || '')) return { sent: false };
     await sendToMarketplace(ctx, { productId, ...(io ? { io } : {}), ...(fetchImpl ? { fetchImpl } : {}) });
     return { sent: true };
   } catch (error) {

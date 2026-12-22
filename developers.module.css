@@ -51,3 +51,19 @@
 .rulesTitle { margin: 0 0 4px; font-size: 15px; font-weight: 600; }
 .rulesGrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px 14px; margin-top: 10px; }
 .rulesPreview { margin: 10px 0 0; padding: 8px 10px; background: #fff; border: 1px dashed #c3c4c7; border-radius: 6px; }
+/* Sales, bundles, coupons and points (20261216) */
+.was { text-decoration: line-through; color: #646970; font-weight: 400; margin-right: 6px; }
+.saleTag { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px; background: #fcf0e3; color: #8a4b00; font-size: 12px; font-weight: 600; }
+.bundleList { margin: 8px 0; padding-left: 18px; font-size: 14px; }
+.bundleList li { margin: 2px 0; }
+.checkout { width: 100%; border-top: 1px solid #f0f0f1; margin-top: 10px; padding-top: 10px; display: grid; gap: 8px; }
+.checkoutRow { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.checkoutRow .input { max-width: 180px; }
+.quote { margin: 0; padding: 0; list-style: none; font-size: 14px; display: grid; gap: 2px; }
+.quote li { display: flex; justify-content: space-between; gap: 12px; }
+.quoteTotal { font-weight: 700; border-top: 1px solid #dcdcde; padding-top: 4px; }
+.pointsStats { display: flex; gap: 18px; flex-wrap: wrap; margin: 6px 0 12px; }
+.pointsStats strong { display: block; font-size: 20px; }
+.copyRow { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
+.copyRow .input { flex: 1 1 280px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.muted { color: #646970; }

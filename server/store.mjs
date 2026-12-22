@@ -34,6 +34,23 @@ import { buyerCopy, rememberRef, reportPurchase, signedPackage } from './platfor
 const enc = encodeURIComponent;
 export const MAX_PACKAGE_BYTES = 40 * 1024 * 1024;
 const SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** A date-time from a form, or null for empty. Throws a sentence for anything else. */
+const momentFrom = (value, what) => {
+  if (value === null || value === undefined || String(value).trim() === '') return null;
+  const time = Date.parse(String(value));
+  if (!Number.isFinite(time)) throw new HttpError(400, `${what} is not a date and time.`);
+  return new Date(time).toISOString();
+};
+/** The plugins a bundle is made of: 2 to 20 different product ids. Checked against the shop in `checkBundleItems`. */
+export const bundleItemsFrom = (raw) => {
+  const list = (Array.isArray(raw) ? raw : []).map((value) => String(value || '').trim().toLowerCase());
+  const items = [...new Set(list)];
+  if (items.length !== list.length) throw new HttpError(400, 'A plugin is in this bundle twice.');
+  if (items.length < 2 || items.length > 20) throw new HttpError(400, 'Choose 2 to 20 of your plugins for the bundle.');
+  if (items.some((id) => !UUID.test(id))) throw new HttpError(400, 'Choose the bundle\'s plugins from your list.');
+  return items;
+};
 const CATEGORIES = ['utility', 'commerce', 'marketing', 'seo', 'media', 'developer', 'integration'];
 const asHttp = (error) => (error instanceof ReleaseSourceError ? new HttpError(error.status, error.message) : error);
 
@@ -127,6 +144,18 @@ export async function savePayments(ctx, body) {
 
 /* ------------------------------------------------------------------------------------------ products */
 
+/** A listing image from this site's Media library, or ''. react-wp.com accepts only these hosts and checks again there. */
+const imageUrl = (value) => {
+  const text = String(value || '').trim();
+  if (!text) return '';
+  let url = null;
+  try { url = new URL(text); } catch { /* refused below */ }
+  if (!url || url.protocol !== 'https:' || !['res.cloudinary.com', 'ik.imagekit.io'].includes(url.hostname) || url.href.length > 500) {
+    throw new HttpError(400, 'Choose an image uploaded to Cloudinary or ImageKit in your Media library.');
+  }
+  return url.href;
+};
+
 const productPatch = (body, { creating }) => {
   const patch = {};
   if (creating || body.slug !== undefined) {
@@ -139,6 +168,10 @@ const productPatch = (body, { creating }) => {
     const title = String(body.title || '').trim();
     if (!title || title.length > 120) throw new HttpError(400, 'A title of up to 120 characters is required.');
     patch.title = title;
+  }
+  if (Array.isArray(body.tags)) patch.tags = body.tags.map((tag) => String(tag)).slice(0, 5);
+  for (const column of ['icon_url', 'banner_url']) {
+    if (body[column] !== undefined) patch[column] = imageUrl(body[column]);
   }
   if (body.description !== undefined) patch.description = String(body.description || '').slice(0, 4000);
   if (body.category !== undefined) patch.category = CATEGORIES.includes(String(body.category)) ? String(body.category) : 'utility';
@@ -169,30 +202,79 @@ const productPatch = (body, { creating }) => {
     if (!['github', 'zip'].includes(String(body.release_source))) throw new HttpError(400, 'Choose "github" or "zip" as the source that rules.');
     patch.release_source = String(body.release_source);
   }
+  // A sale (20261216): a lower price, optionally between two moments. Empty = no sale.
+  if (body.sale_price !== undefined) {
+    if (body.sale_price === null || body.sale_price === '') patch.sale_price = null;
+    else {
+      const sale = Number(body.sale_price);
+      if (!Number.isFinite(sale) || sale < 0 || sale > 100000) throw new HttpError(400, 'A sale price is an amount in US dollars, or leave it empty for no sale.');
+      patch.sale_price = Math.round(sale * 100) / 100;
+    }
+  }
+  if (body.sale_starts_at !== undefined) patch.sale_starts_at = momentFrom(body.sale_starts_at, 'The sale start');
+  if (body.sale_ends_at !== undefined) patch.sale_ends_at = momentFrom(body.sale_ends_at, 'The sale end');
+  if (patch.sale_starts_at && patch.sale_ends_at && Date.parse(patch.sale_ends_at) <= Date.parse(patch.sale_starts_at)) {
+    throw new HttpError(400, 'The sale has to end after it starts.');
+  }
+  if (body.bundle_items !== undefined) patch.bundle_items = bundleItemsFrom(body.bundle_items);
   return patch;
 };
+
+/** The plugins of a bundle must be this shop's own plugins (not bundles, not marketplace mirrors). Throws a sentence. */
+async function checkBundleItems(ctx, items, selfId = '') {
+  if (selfId && items.includes(selfId)) throw new HttpError(400, 'A bundle cannot contain itself.');
+  const rows = await select(ctx, `dev_products?id=in.(${items.join(',')})&select=id,title,kind,managed_by,status,current_version`, 'service');
+  if (rows.length !== items.length) throw new HttpError(400, 'One of the chosen plugins no longer exists.');
+  const wrong = rows.filter((row) => row.kind !== 'plugin' || row.managed_by);
+  if (wrong.length) throw new HttpError(400, `A bundle holds your own plugins only, not other bundles or Marketplace plugins: ${wrong.map((row) => row.title).join(', ')}.`);
+  return rows;
+}
 
 export async function saveProduct(ctx, body, userId) {
   const id = String(body?.id || '').trim();
   if (!id) {
     const patch = productPatch(body || {}, { creating: true });
-    return insert(ctx, 'dev_products', { ...patch, created_by: userId }, 'service').catch((error) => {
+    const bundle = body?.kind === 'bundle';
+    if (bundle) {
+      if (!patch.bundle_items) throw new HttpError(400, 'Choose 2 to 20 of your plugins for the bundle.');
+      await checkBundleItems(ctx, patch.bundle_items);
+      if (!(Number(patch.price) > 0)) throw new HttpError(400, 'A bundle needs a price.');
+      // A bundle starts as a draft: it goes on sale with Save once its plugins are on sale.
+      patch.status = 'draft';
+    } else if (patch.bundle_items) {
+      throw new HttpError(400, 'Only a bundle lists plugins.');
+    }
+    if (patch.sale_price !== undefined && patch.sale_price !== null && !(patch.sale_price < Number(patch.price || 0))) {
+      throw new HttpError(400, 'The sale price has to be lower than the price.');
+    }
+    return insert(ctx, 'dev_products', { ...patch, ...(bundle ? { kind: 'bundle' } : {}), created_by: userId }, 'service').catch((error) => {
       if (error instanceof HttpError && error.status === 409) throw new HttpError(409, `The id "${patch.slug}" is already used by another plugin of yours.`);
       throw error;
     });
   }
-  const current = (await select(ctx, `dev_products?id=eq.${enc(id)}&select=id,slug,status,current_version,release_source,source_repo,source_private,price`, 'service'))[0];
+  const current = (await select(ctx, `dev_products?id=eq.${enc(id)}&select=id,slug,status,current_version,release_source,source_repo,source_private,price,kind,bundle_items,sale_price`, 'service'))[0];
   if (!current) throw new HttpError(404, 'That plugin does not exist.');
   const patch = productPatch(body || {}, { creating: false });
   if (patch.slug && patch.slug !== current.slug) {
     throw new HttpError(409, 'The id of a plugin cannot change: licence keys are issued for it and its package is stored under it.');
   }
   delete patch.slug;
-  if (patch.status === 'published') {
+  const isBundle = current.kind === 'bundle';
+  if (patch.bundle_items && !isBundle) throw new HttpError(400, 'Only a bundle lists plugins.');
+  if (patch.bundle_items) await checkBundleItems(ctx, patch.bundle_items, id);
+  if (patch.status === 'published' && isBundle) {
+    // A bundle has no package: it can go on sale once every plugin in it is on sale with a published version.
+    const items = await checkBundleItems(ctx, patch.bundle_items || current.bundle_items || [], id);
+    const off = items.filter((row) => row.status !== 'published' || !row.current_version);
+    if (off.length) throw new HttpError(409, `Put these plugins on sale first: ${off.map((row) => row.title).join(', ')}. A bundle is sold only while all of its plugins are.`);
+  } else if (patch.status === 'published') {
     const live = await select(ctx, `dev_versions?product_id=eq.${enc(id)}&status=eq.published&select=version&limit=1`, 'service');
     if (!live.length) throw new HttpError(409, 'Upload a version first: a plugin with no published version cannot be put on sale.');
   }
   const nextPrice = patch.price !== undefined ? patch.price : Number(current.price);
+  if (isBundle && !(nextPrice > 0)) throw new HttpError(400, 'A bundle needs a price.');
+  const nextSale = patch.sale_price !== undefined ? patch.sale_price : current.sale_price;
+  if (nextSale !== null && nextSale !== undefined && !(Number(nextSale) < nextPrice)) throw new HttpError(400, 'The sale price has to be lower than the price. Clear the sale price, or raise the price.');
   // A priced plugin goes on sale only when a buyer can actually pay: checked when it is put on sale, or made paid while on sale.
   const nextStatus = patch.status !== undefined ? patch.status : current.status;
   const goesOnSale = patch.status === 'published' && current.status !== 'published';
@@ -211,6 +293,8 @@ export async function saveProduct(ctx, body, userId) {
 export async function deleteProduct(ctx, id) {
   const product = (await select(ctx, `dev_products?id=eq.${enc(id)}&select=id,slug`, 'service'))[0];
   if (!product) throw new HttpError(404, 'That plugin does not exist.');
+  const bundles = await select(ctx, `dev_products?kind=eq.bundle&bundle_items=cs.${enc(`{${product.id}}`)}&select=title`, 'service');
+  if (bundles.length) throw new HttpError(409, `This plugin is in a bundle (${bundles.map((row) => row.title).join(', ')}). Take it out of the bundle first.`);
   const orders = await select(ctx, `dev_orders?product_id=eq.${enc(id)}&select=id&limit=1`, 'service');
   if (orders.length) throw new HttpError(409, 'This plugin has orders and licences, which have to be kept. Archive it instead: it disappears from the shop and keeps working for people who bought it.');
   const versions = await select(ctx, `dev_versions?product_id=eq.${enc(id)}&select=storage_path`, 'service');
@@ -292,8 +376,9 @@ export async function storeVersion(ctx, { product, version, changelog, bytes, ac
 }
 
 export async function uploadVersion(ctx, { productId, version, changelog, bytes, acceptFindings, userId }) {
-  const product = (await select(ctx, `dev_products?id=eq.${enc(productId)}&select=id,slug,current_version`, 'service'))[0];
+  const product = (await select(ctx, `dev_products?id=eq.${enc(productId)}&select=id,slug,current_version,kind`, 'service'))[0];
   if (!product) throw new HttpError(404, 'That plugin does not exist.');
+  if (product.kind === 'bundle') throw new HttpError(400, 'A bundle has no package of its own: its plugins keep theirs.');
   return storeVersion(ctx, { product, version, changelog, bytes, acceptFindings, userId });
 }
 
@@ -320,9 +405,10 @@ export async function importFromRelease(ctx, { productId, repositoryUrl, acceptF
     ? null
     : (() => { try { return parseRepositoryUrl(repositoryUrl); } catch (error) { throw asHttp(error); } })();
   let product = productId
-    ? (await select(ctx, `dev_products?id=eq.${enc(productId)}&select=id,slug,current_version,source_repo,source_repo_id,price,source_private`, 'service'))[0]
+    ? (await select(ctx, `dev_products?id=eq.${enc(productId)}&select=id,slug,current_version,source_repo,source_repo_id,price,source_private,kind`, 'service'))[0]
     : null;
   if (productId && !product) throw new HttpError(404, 'That plugin does not exist.');
+  if (product?.kind === 'bundle') throw new HttpError(400, 'A bundle has no package of its own: its plugins keep theirs.');
   const address = product?.source_repo ? `https://github.com/${product.source_repo}` : repositoryUrl;
 
   if (!product) {
@@ -447,7 +533,8 @@ export async function checkProductReleases(ctx, { staleMs = AUTO_RELEASE_CHECK_M
 export async function completePaid(ctx, { orderId, ref, amount, currency }) {
   const order = (await select(ctx, `dev_orders?id=eq.${enc(orderId)}&select=id,product_id,provider,status`, 'service'))[0];
   if (!order) throw new HttpError(404, 'That order does not exist.');
-  const product = (await select(ctx, `dev_products?id=eq.${enc(order.product_id)}&select=id,slug,license_days`, 'service'))[0];
+  const product = (await select(ctx, `dev_products?id=eq.${enc(order.product_id)}&select=id,slug,license_days,kind,bundle_items`, 'service'))[0];
+  if (product?.kind === 'bundle') return completeBundle(ctx, { order, product, ref, amount, currency });
   const { privateKey } = await licenseKeys(ctx);
   const stamp = expiryStamp(product.license_days);
   const serial = newSerial();
@@ -467,15 +554,60 @@ export async function completePaid(ctx, { orderId, ref, amount, currency }) {
   return result;
 }
 
-export async function claimFree(ctx, user, productId, { platformRef = '' } = {}) {
-  const order = await rpc(ctx, 'dev_place_order', { p_product: productId, p_user: user.id, p_provider: 'free' }, 'service');
+/**
+ * A paid (or free) bundle order: one licence per plugin in it, each signed for its own plugin with the bundle's term, recorded once by
+ * dev_complete_bundle (child orders of 0). Each child is reported to react-wp.com like any sale of a listed plugin.
+ */
+async function completeBundle(ctx, { order, product, ref, amount, currency }) {
+  const ids = (product.bundle_items || []).filter((id) => UUID.test(String(id)));
+  const items = ids.length ? await select(ctx, `dev_products?id=in.(${ids.join(',')})&select=id,slug`, 'service') : [];
+  const { privateKey } = await licenseKeys(ctx);
+  const stamp = expiryStamp(product.license_days);
+  const end = expiryDate(stamp);
+  const licenses = items.map((item) => {
+    const serial = newSerial();
+    return { product_id: item.id, serial, key: signLicenseKey({ plugin: item.slug, stamp, serial, privateKey }), expires: end ? end.toISOString() : '' };
+  });
+  const result = await rpc(ctx, 'dev_complete_bundle', {
+    p_order: order.id, p_provider_ref: ref || '', p_amount: amount ?? 0, p_currency: currency || 'usd', p_licenses: licenses,
+  }, 'service');
+  if (!result?.repeat) {
+    await announcePayment('complete', { scope: 'developers', gateway: order.provider, order_id: order.id, amount: Number(amount ?? 0), currency: String(currency || 'usd').toUpperCase(), reference: ref || '', plugin: product.slug });
+    for (const license of result?.licenses || []) await reportPurchase(ctx, license.order_id);
+  }
+  return { ...result, license_key: result?.licenses?.[0]?.license_key || '' };
+}
+
+/** The extras a buyer may send with an order: a coupon code, whether to spend points, and a referral code. Bounded and cleaned. */
+export const orderExtras = (body = {}) => ({
+  coupon: String(body.coupon || '').toUpperCase().replace(/\s/g, '').slice(0, 40),
+  points: body.use_points === true ? 1_000_000 : 0,
+  referral: String(body.referral || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12),
+});
+
+/** What the order would cost this buyer now (price, sale, coupon, points), for the store to show before paying. Writes nothing. */
+export async function quoteOrder(ctx, user, productId, extras = {}) {
+  return rpc(ctx, 'dev_quote', { p_product: productId, p_user: user?.id || null, p_coupon: extras.coupon || '', p_points: extras.points || 0 }, 'service');
+}
+
+export async function claimFree(ctx, user, productId, { platformRef = '', coupon = '', points = 0, referral = '' } = {}) {
+  const order = await rpc(ctx, 'dev_place_order', {
+    p_product: productId, p_user: user.id, p_provider: 'free', p_coupon: coupon, p_points: points, p_referral: referral,
+  }, 'service');
   if (Number(order.amount) !== 0) throw new HttpError(400, 'This plugin is not free.');
   await rememberRef(ctx, order.order_id, platformRef);
   return completePaid(ctx, { orderId: order.order_id, ref: '', amount: 0, currency: 'usd' });
 }
 
 /** Opens a payment for a product. The browser sent a product id and a provider name; everything else is read here. */
-export async function startCheckout(ctx, user, { productId, provider, platformRef = '', fetchImpl = fetch }) {
+export async function startCheckout(ctx, user, { productId, provider, platformRef = '', coupon = '', points = 0, referral = '', fetchImpl = fetch }) {
+  // A coupon or points that leave nothing to pay: the order is free and done here, no payment page.
+  const quote = coupon || points ? await quoteOrder(ctx, user, productId, { coupon, points }) : null;
+  if (quote?.coupon_error) throw new HttpError(400, quote.coupon_error);
+  if (quote && Number(quote.amount) === 0 && Number(quote.price) > 0) {
+    const done = await claimFree(ctx, user, productId, { platformRef, coupon, points, referral });
+    return { url: `${ctx.origin}/store?paid=1&free=1`, id: '', free: true, license_key: done?.license_key || '' };
+  }
   const gateway = await shopGateway(provider);
   const config = await readPaymentsConfig(ctx);
   if (!gatewayEnabled(config, gateway.id)) throw new HttpError(409, `${gateway.label} is not available in this shop.`);
@@ -485,9 +617,15 @@ export async function startCheckout(ctx, user, { productId, provider, platformRe
     throw new HttpError(501, `${gateway.label} is switched on but not finished: ${status.missing.join(', ')} is not set. The shop owner has to finish it under Developers → Payments.`);
   }
   // The price is read in SQL from the product; the gateway is only handed the order's own amount.
-  const order = await rpc(ctx, 'dev_place_order', { p_product: productId, p_user: user.id, p_provider: gateway.id }, 'service');
+  const order = await rpc(ctx, 'dev_place_order', {
+    p_product: productId, p_user: user.id, p_provider: gateway.id, p_coupon: coupon, p_points: points, p_referral: referral,
+  }, 'service');
   // The buyer pressed Buy on react-wp.com: the reference stays with the order until the paid sale is reported there.
   await rememberRef(ctx, order.order_id, platformRef);
+  if (Number(order.amount) === 0) {
+    const done = await completePaid(ctx, { orderId: order.order_id, ref: '', amount: 0, currency: 'usd' });
+    return { url: `${ctx.origin}/store?paid=1&free=1`, id: '', free: true, license_key: done?.license_key || '' };
+  }
   const success = `${ctx.origin}/store?order=${order.order_id}&paid=1&gateway=${encodeURIComponent(gateway.id)}`;
   const cancel = `${ctx.origin}/store?cancelled=1`;
   try {

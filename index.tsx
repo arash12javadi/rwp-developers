@@ -10,6 +10,7 @@ import manifest from './manifest.json';
  *   - Plugins: publish them (ZIP upload or a GitHub release) into your own private Supabase storage.
  *   - Sales / Payments: sell them with your own Stripe or NOWPayments account and licence keys signed with your own key.
  *
+ *   - Coupons & points: coupon codes, sale prices (on each plugin), bundles, loyalty points and shop referrals.
  *   - Messages: buyers' questions, support and refund requests from react-wp.com, answered and decided here.
  *
  * The only calls to react-wp.com go over the site's own account link (opt-in): the marketplace listing, sales reported to a
@@ -38,6 +39,7 @@ export const developersCleanup = defineRwpPlugin(manifest, ({ admin, routes, sho
         { id: 'plugins', label: 'Your plugins', icon: '📦' },
         { id: 'check', label: 'Plugin Check', icon: '🛡️' },
         { id: 'sales', label: 'Sales & licences', icon: '💳' },
+        { id: 'coupons', label: 'Coupons & points', icon: '🏷️' },
         { id: 'payments', label: 'Payments & key', icon: '⚙️' },
         { id: 'messages', label: 'Messages', icon: '💬' },
       ],

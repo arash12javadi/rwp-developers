@@ -27,7 +27,15 @@ const COVERAGE: Array<{ value: Coverage; label: string }> = [
 export default function SellingRulesEditor({ value, onChange, disabled = false }: Props) {
   const id = useId();
   const rules = normalizeRules(value);
-  const set = (patch: Partial<SellingRules>) => onChange(normalizeRules({ ...rules, ...patch, preset: 'custom' }));
+  // The text boxes keep exactly what is typed: normalising a half-typed address or a trailing space would erase it under the
+  // cursor. Saving checks them (checkRules) and says what is wrong.
+  const typed = {
+    support_contact: String(value?.support_contact ?? ''),
+    terms_url: String(value?.terms_url ?? ''),
+    notes: String(value?.notes ?? ''),
+  };
+  const set = (patch: Partial<SellingRules>) => onChange({ ...normalizeRules({ ...rules, ...patch, preset: 'custom' }), ...typed });
+  const type = (patch: Partial<SellingRules>) => onChange({ ...rules, ...typed, ...patch, preset: 'custom' });
   const refundOn = rules.refund !== 'none';
 
   return (
@@ -45,8 +53,8 @@ export default function SellingRulesEditor({ value, onChange, disabled = false }
           className={styles.select}
           value={rules.preset}
           onChange={(event) => {
-            if (event.target.value === 'custom') onChange(normalizeRules({ ...rules, preset: 'custom' }));
-            else onChange({ ...rulesFromPreset(event.target.value), support_contact: rules.support_contact, terms_url: rules.terms_url, notes: rules.notes });
+            if (event.target.value === 'custom') onChange({ ...rules, ...typed, preset: 'custom' });
+            else onChange({ ...rulesFromPreset(event.target.value), ...typed });
           }}
         >
           {RULE_PRESETS.map((preset) => <option key={preset.id} value={preset.id}>{preset.label}</option>)}
@@ -99,16 +107,16 @@ export default function SellingRulesEditor({ value, onChange, disabled = false }
       <div className={styles.rulesGrid}>
         <div className={styles.field}>
           <label htmlFor={`${id}-contact`}>Where buyers get support</label>
-          <input id={`${id}-contact`} className={styles.input} value={rules.support_contact} placeholder="support@example.com or https://…" onChange={(event) => onChange({ ...rules, support_contact: event.target.value, preset: 'custom' })} />
+          <input id={`${id}-contact`} className={styles.input} value={typed.support_contact} placeholder="support@example.com or https://…" onChange={(event) => type({ support_contact: event.target.value })} />
         </div>
         <div className={styles.field}>
           <label htmlFor={`${id}-terms`}>Link to your own terms (optional)</label>
-          <input id={`${id}-terms`} className={styles.input} value={rules.terms_url} placeholder="https://example.com/terms" onChange={(event) => onChange({ ...rules, terms_url: event.target.value, preset: 'custom' })} />
+          <input id={`${id}-terms`} className={styles.input} value={typed.terms_url} placeholder="https://example.com/terms" onChange={(event) => type({ terms_url: event.target.value })} />
         </div>
       </div>
       <div className={styles.field}>
         <label htmlFor={`${id}-notes`}>One more sentence for the card (optional)</label>
-        <input id={`${id}-notes`} className={styles.input} maxLength={NOTES_MAX} value={rules.notes} placeholder="For example: refunds are not possible once the plugin was used on more than one site." onChange={(event) => onChange({ ...rules, notes: event.target.value, preset: 'custom' })} />
+        <input id={`${id}-notes`} className={styles.input} maxLength={NOTES_MAX} value={typed.notes} placeholder="For example: refunds are not possible once the plugin was used on more than one site." onChange={(event) => type({ notes: event.target.value })} />
       </div>
 
       <p className={styles.rulesPreview} aria-live="polite">

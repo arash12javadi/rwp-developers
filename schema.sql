@@ -40,6 +40,27 @@ alter table public.dev_products drop constraint if exists dev_products_selling_r
 alter table public.dev_products add constraint dev_products_selling_rules_check
   check (jsonb_typeof(selling_rules) = 'object' and pg_column_size(selling_rules) < 4000);
 
+-- Tags (20261220): lower case, single spaces, no duplicates, five at most. Cleaned here so every way of writing them agrees.
+alter table public.dev_products add column if not exists tags text[] not null default '{}';
+create or replace function public.dev_clean_tags()
+returns trigger language plpgsql set search_path = public as $$
+begin
+  select coalesce(array_agg(t.tag order by t.first), '{}') into new.tags from (
+    select x.tag, min(x.n) as first from (
+      select trim(left(trim(regexp_replace(regexp_replace(lower(coalesce(u.v, '')), '[<>"]', '', 'g'), '[[:space:],]+', ' ', 'g')), 24)) as tag, u.n
+      from unnest(new.tags) with ordinality as u(v, n)
+    ) x where x.tag <> '' group by x.tag
+  ) t;
+  if cardinality(new.tags) > 5 then
+    raise exception 'A plugin can have at most 5 tags.' using errcode = '23514';
+  end if;
+  return new;
+end;
+$$;
+drop trigger if exists dev_products_clean_tags on public.dev_products;
+create trigger dev_products_clean_tags before insert or update of tags on public.dev_products
+  for each row execute function public.dev_clean_tags();
+
 -- One row per uploaded version. The package itself is a private object in Storage (`storage_path`); only the
 -- server ever reads it, and only for a buyer whose licence verifies.
 create table if not exists public.dev_versions (
@@ -139,6 +160,123 @@ alter table public.dev_secrets drop constraint if exists dev_secrets_name_check;
 alter table public.dev_secrets add constraint dev_secrets_name_check
   check (name ~ '^[a-z0-9_]{1,64}$' or name ~ '^gw:[a-z][a-z0-9_-]{1,30}:[a-z][a-z0-9_]{1,40}$');
 
+-- Bundles, sales, coupons and loyalty points (20261216) ----------------------------------------------------------------------
+-- A bundle is a product of its own (kind = 'bundle') that sells 2 to 20 of this shop's plugins at one price. It has no package:
+-- a paid bundle order gets one child order and one licence per plugin (dev_complete_bundle), so every plugin installs, updates
+-- and refunds with its own key. Its plugins must be this shop's own (managed_by = ''), never another bundle.
+alter table public.dev_products add column if not exists kind text not null default 'plugin';
+alter table public.dev_products add column if not exists bundle_items uuid[] not null default '{}';
+alter table public.dev_products drop constraint if exists dev_products_kind_check;
+alter table public.dev_products add constraint dev_products_kind_check check (
+  (kind = 'plugin' and cardinality(bundle_items) = 0) or (kind = 'bundle' and cardinality(bundle_items) between 2 and 20));
+-- A sale: a lower price, optionally between two moments. The order reads it in SQL (dev_price_now), never from a request.
+alter table public.dev_products add column if not exists sale_price numeric(12,2);
+alter table public.dev_products add column if not exists sale_starts_at timestamptz;
+alter table public.dev_products add column if not exists sale_ends_at timestamptz;
+alter table public.dev_products drop constraint if exists dev_products_sale_check;
+alter table public.dev_products add constraint dev_products_sale_check check (
+  sale_price is null or (sale_price >= 0 and sale_price < price and (sale_starts_at is null or sale_ends_at is null or sale_ends_at > sale_starts_at)));
+
+-- What an order was before its discounts, and what paid it: list_price (the price, or the sale price, when the order opened),
+-- discount (the coupon's part), points_used / points_value (loyalty points spent and what they were worth), points_earned (given
+-- when it was paid). amount stays what the buyer pays with money. A child of a bundle order carries parent_order_id and amount 0.
+alter table public.dev_orders add column if not exists list_price numeric(12,2);
+alter table public.dev_orders add column if not exists discount numeric(12,2) not null default 0;
+alter table public.dev_orders add column if not exists coupon_id uuid;
+alter table public.dev_orders add column if not exists coupon_code text not null default '';
+alter table public.dev_orders add column if not exists points_used numeric(12,2) not null default 0;
+alter table public.dev_orders add column if not exists points_value numeric(12,2) not null default 0;
+alter table public.dev_orders add column if not exists points_earned numeric(12,2) not null default 0;
+alter table public.dev_orders add column if not exists parent_order_id uuid references public.dev_orders(id) on delete restrict;
+alter table public.dev_orders drop constraint if exists dev_orders_discounts_check;
+alter table public.dev_orders add constraint dev_orders_discounts_check
+  check (discount >= 0 and points_used >= 0 and points_value >= 0 and points_earned >= 0 and char_length(coupon_code) <= 40);
+create index if not exists dev_orders_parent_idx on public.dev_orders(parent_order_id) where parent_order_id is not null;
+create index if not exists dev_orders_coupon_idx on public.dev_orders(coupon_id) where coupon_id is not null;
+
+-- The loyalty programme's settings (owner-only, like the rest of dev_settings); the store reads them through dev_loyalty_public().
+alter table public.dev_settings add column if not exists loyalty jsonb not null default '{}'::jsonb;
+alter table public.dev_settings drop constraint if exists dev_settings_loyalty_check;
+alter table public.dev_settings add constraint dev_settings_loyalty_check check (jsonb_typeof(loyalty) = 'object' and pg_column_size(loyalty) < 2000);
+
+-- Coupons. A code is upper case (the server upper-cases what a buyer types). percent: 1-100 % off; fixed: that many dollars off.
+-- product_ids empty = every product; min_total compares with the price after a sale; a use counts once its order is paid (or
+-- refunded), or while it is pending for less than 24 hours, so an abandoned checkout gives the use back by itself.
+create table if not exists public.dev_coupons (
+  id uuid primary key default gen_random_uuid(),
+  code text not null unique check (code ~ '^[A-Z0-9][A-Z0-9_-]{2,31}$'),
+  kind text not null default 'percent' check (kind in ('percent', 'fixed')),
+  amount numeric(12,2) not null check (amount > 0 and amount <= 100000),
+  product_ids uuid[] not null default '{}',
+  min_total numeric(12,2) not null default 0 check (min_total >= 0),
+  max_uses integer check (max_uses is null or max_uses between 1 and 1000000),
+  per_user_limit integer not null default 1 check (per_user_limit between 1 and 1000),
+  starts_at timestamptz,
+  ends_at timestamptz,
+  active boolean not null default true,
+  note text not null default '' check (char_length(note) <= 300),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  check (kind <> 'percent' or amount <= 100),
+  check (starts_at is null or ends_at is null or ends_at > starts_at),
+  check (cardinality(product_ids) <= 200)
+);
+
+-- Loyalty points: one balance per buyer and the ledger behind it (every change is a line, and a reference makes each one happen once).
+--   earn      points for a paid order (amount paid with money x earn rate)       redeem   points spent on an order
+--   release   points back from an order that failed or was abandoned            reverse  a full refund: spent points back, earned ones taken
+--   referral  a referred buyer's first paid order                                adjust   the shop owner, with a reason the buyer reads
+create table if not exists public.dev_points_accounts (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  balance numeric(12,2) not null default 0,
+  earned numeric(12,2) not null default 0,
+  spent numeric(12,2) not null default 0,
+  updated_at timestamptz not null default now()
+);
+create table if not exists public.dev_points_ledger (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  points numeric(12,2) not null check (points <> 0),
+  balance_after numeric(12,2) not null,
+  kind text not null check (kind in ('earn', 'redeem', 'release', 'reverse', 'referral', 'adjust')),
+  reference text not null default '' check (char_length(reference) <= 120),
+  note text not null default '' check (char_length(note) <= 500),
+  actor uuid references auth.users(id) on delete set null,
+  created_at timestamptz not null default now()
+);
+create index if not exists dev_points_ledger_user_idx on public.dev_points_ledger(user_id, created_at desc);
+create unique index if not exists dev_points_ledger_once_idx on public.dev_points_ledger(kind, reference) where reference <> '';
+
+-- Referrals: each buyer has a code (8 letters and digits); a new buyer who opens the store with ?ref=CODE and pays for a first order
+-- earns the referrer points once. One referrer per buyer, never yourself, never after a buyer already paid for something here.
+create table if not exists public.dev_referral_codes (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  code text not null unique check (code ~ '^[A-Z2-9]{8}$'),
+  created_at timestamptz not null default now()
+);
+create table if not exists public.dev_referrals (
+  referred_id uuid primary key references auth.users(id) on delete cascade,
+  referrer_id uuid not null references auth.users(id) on delete cascade,
+  code text not null default '',
+  status text not null default 'pending' check (status in ('pending', 'credited', 'refused')),
+  order_id uuid,
+  points numeric(12,2) not null default 0,
+  reason text not null default '' check (char_length(reason) <= 300),
+  created_at timestamptz not null default now(),
+  credited_at timestamptz,
+  check (referred_id <> referrer_id)
+);
+create index if not exists dev_referrals_referrer_idx on public.dev_referrals(referrer_id, created_at desc);
+
+-- None of these is read or written by a browser: the server reads them with the secret key and changes them through the functions below.
+alter table public.dev_coupons enable row level security;
+alter table public.dev_points_accounts enable row level security;
+alter table public.dev_points_ledger enable row level security;
+alter table public.dev_referral_codes enable row level security;
+alter table public.dev_referrals enable row level security;
+revoke all on public.dev_coupons, public.dev_points_accounts, public.dev_points_ledger, public.dev_referral_codes, public.dev_referrals from anon, authenticated;
+grant all on public.dev_coupons, public.dev_points_accounts, public.dev_points_ledger, public.dev_referral_codes, public.dev_referrals to service_role;
+
 create or replace function public.dev_touch()
 returns trigger language plpgsql as $$
 begin
@@ -206,54 +344,255 @@ create policy "Owners manage developer settings"
   using (public.user_has_cap('manage_options'))
   with check (public.user_has_cap('manage_options'));
 
--- The public shop window: published products and their current published version, without a storage path.
-create or replace function public.dev_store_catalog()
-returns jsonb language sql stable security definer set search_path = public as $$
-  select coalesce(jsonb_agg(jsonb_build_object(
-    'id', p.id, 'slug', p.slug, 'title', p.title, 'description', p.description, 'category', p.category,
-    'price', p.price, 'license_days', p.license_days, 'version', p.current_version, 'selling_rules', p.selling_rules,
-    'changelog', coalesce(v.changelog, ''), 'size', coalesce(v.size, 0), 'updated_at', coalesce(v.created_at, p.updated_at)
-  ) order by p.title), '[]'::jsonb)
-  from public.dev_products p
-  join public.dev_versions v on v.product_id = p.id and v.version = p.current_version and v.status = 'published'
-  where p.status = 'published' and p.managed_by = '';
+-- A sale price applies while now() is inside its window (either end may be open). Used by the catalogue and by every order.
+create or replace function public.dev_price_now(p_price numeric, p_sale numeric, p_starts timestamptz, p_ends timestamptz)
+returns numeric language sql stable set search_path = public as $$
+  select case when p_sale is not null and p_sale < p_price and (p_starts is null or p_starts <= now()) and (p_ends is null or p_ends > now())
+              then p_sale else p_price end;
 $$;
 
--- Opens an order at the stored price. service_role only: the browser can ask for a product, never for an amount.
-create or replace function public.dev_place_order(p_product uuid, p_user uuid, p_provider text)
+-- The public shop window: published products and their current published version, without a storage path. A sale shows its
+-- price and end; a bundle (20261216) shows its plugins and what they cost one by one, and only while every one of them is on sale.
+create or replace function public.dev_store_catalog()
+returns jsonb language plpgsql stable security definer set search_path = public as $$
+begin
+  return coalesce((
+    select jsonb_agg(item order by item ->> 'title') from (
+      select jsonb_build_object(
+        'id', p.id, 'slug', p.slug, 'title', p.title, 'description', p.description, 'category', p.category, 'kind', 'plugin',
+        'price', p.price, 'sale_price', case when public.dev_price_now(p.price, p.sale_price, p.sale_starts_at, p.sale_ends_at) < p.price then public.dev_price_now(p.price, p.sale_price, p.sale_starts_at, p.sale_ends_at) end,
+        'sale_ends_at', case when public.dev_price_now(p.price, p.sale_price, p.sale_starts_at, p.sale_ends_at) < p.price then p.sale_ends_at end,
+        'license_days', p.license_days, 'version', p.current_version, 'selling_rules', p.selling_rules,
+        'changelog', coalesce(v.changelog, ''), 'size', coalesce(v.size, 0), 'updated_at', coalesce(v.created_at, p.updated_at)
+      ) as item
+      from public.dev_products p
+      join public.dev_versions v on v.product_id = p.id and v.version = p.current_version and v.status = 'published'
+      where p.status = 'published' and p.managed_by = '' and p.kind = 'plugin'
+      union all
+      select jsonb_build_object(
+        'id', b.id, 'slug', b.slug, 'title', b.title, 'description', b.description, 'category', b.category, 'kind', 'bundle',
+        'price', b.price, 'sale_price', case when public.dev_price_now(b.price, b.sale_price, b.sale_starts_at, b.sale_ends_at) < b.price then public.dev_price_now(b.price, b.sale_price, b.sale_starts_at, b.sale_ends_at) end,
+        'sale_ends_at', case when public.dev_price_now(b.price, b.sale_price, b.sale_starts_at, b.sale_ends_at) < b.price then b.sale_ends_at end,
+        'license_days', b.license_days, 'version', '', 'selling_rules', b.selling_rules, 'changelog', '', 'size', 0, 'updated_at', b.updated_at,
+        'items', (select jsonb_agg(jsonb_build_object('id', i.id, 'slug', i.slug, 'title', i.title,
+                    'price', public.dev_price_now(i.price, i.sale_price, i.sale_starts_at, i.sale_ends_at)) order by array_position(b.bundle_items, i.id))
+                  from public.dev_products i where i.id = any(b.bundle_items)),
+        'items_value', (select sum(public.dev_price_now(i.price, i.sale_price, i.sale_starts_at, i.sale_ends_at)) from public.dev_products i where i.id = any(b.bundle_items))
+      )
+      from public.dev_products b
+      where b.status = 'published' and b.managed_by = '' and b.kind = 'bundle'
+        and not exists (
+          select 1 from unnest(b.bundle_items) as want(id)
+          where not exists (
+            select 1 from public.dev_products i
+            join public.dev_versions v on v.product_id = i.id and v.version = i.current_version and v.status = 'published'
+            where i.id = want.id and i.status = 'published' and i.managed_by = '' and i.kind = 'plugin'
+          )
+        )
+    ) rows
+  ), '[]'::jsonb);
+end;
+$$;
+
+-- What one product costs this buyer now: the price (or sale price), a coupon, loyalty points. Writes nothing and never raises for
+-- a coupon or points problem (it says why in coupon_error / points_note), so the store can show a live total. service_role only.
+--   p_points  the points the buyer wants to spend (null or 0 = none; more than allowed is lowered to the most allowed)
+create or replace function public.dev_quote(p_product uuid, p_user uuid, p_coupon text default '', p_points numeric default 0)
+returns jsonb language plpgsql stable security definer set search_path = public as $$
+declare
+  v_product public.dev_products%rowtype;
+  v_loyalty jsonb := public.dev_loyalty();
+  v_price numeric;
+  v_coupon public.dev_coupons%rowtype;
+  v_code text := upper(regexp_replace(coalesce(p_coupon, ''), '\s', '', 'g'));
+  v_coupon_error text := '';
+  v_discount numeric := 0;
+  v_after numeric;
+  v_available numeric := 0;
+  v_points numeric := 0;
+  v_value numeric := 0;
+  v_cap numeric;
+  v_point_value numeric := (v_loyalty ->> 'point_value')::numeric;
+  v_points_note text := '';
+  v_amount numeric;
+  v_uses integer;
+begin
+  if auth.role() <> 'service_role' then
+    raise exception 'Only the server can price an order.' using errcode = '42501';
+  end if;
+  select * into v_product from public.dev_products where id = p_product and status = 'published' and managed_by = '';
+  if v_product.id is null then
+    raise exception 'That plugin is not for sale.' using errcode = 'P0002';
+  end if;
+  v_price := public.dev_price_now(v_product.price, v_product.sale_price, v_product.sale_starts_at, v_product.sale_ends_at);
+
+  if v_code <> '' and v_price > 0 then
+    select * into v_coupon from public.dev_coupons where code = v_code;
+    if v_coupon.id is null or not v_coupon.active then
+      v_coupon_error := 'That coupon code is not valid.';
+    elsif v_coupon.starts_at is not null and v_coupon.starts_at > now() then
+      v_coupon_error := 'That coupon cannot be used yet.';
+    elsif v_coupon.ends_at is not null and v_coupon.ends_at <= now() then
+      v_coupon_error := 'That coupon has expired.';
+    elsif cardinality(v_coupon.product_ids) > 0 and not (v_product.id = any(v_coupon.product_ids)) then
+      v_coupon_error := 'That coupon is not for this plugin.';
+    elsif v_price < v_coupon.min_total then
+      v_coupon_error := format('That coupon needs an order of at least $%s.', to_char(v_coupon.min_total, 'FM999999990.00'));
+    else
+      select count(*) into v_uses from public.dev_orders o
+       where o.coupon_id = v_coupon.id and o.parent_order_id is null
+         and (o.status in ('paid', 'refunded') or (o.status = 'pending' and o.created_at > now() - interval '24 hours'));
+      if v_coupon.max_uses is not null and v_uses >= v_coupon.max_uses then
+        v_coupon_error := 'That coupon has been used up.';
+      else
+        select count(*) into v_uses from public.dev_orders o
+         where o.coupon_id = v_coupon.id and o.buyer_id = p_user and o.parent_order_id is null
+           and (o.status in ('paid', 'refunded') or (o.status = 'pending' and o.created_at > now() - interval '24 hours'));
+        if v_uses >= v_coupon.per_user_limit then
+          v_coupon_error := 'You have already used that coupon.';
+        else
+          v_discount := case when v_coupon.kind = 'percent' then round(v_price * v_coupon.amount / 100, 2) else least(v_coupon.amount, v_price) end;
+        end if;
+      end if;
+    end if;
+  elsif v_code <> '' then
+    v_coupon_error := 'This plugin is free: no coupon is needed.';
+  end if;
+  v_after := greatest(v_price - v_discount, 0);
+  -- Card payments have a minimum (Stripe: $0.50). Less than that left after a coupon is given too: the order becomes free.
+  if v_discount > 0 and v_after > 0 and v_after < 0.5 then
+    v_discount := v_price;
+    v_after := 0;
+  end if;
+
+  if (v_loyalty ->> 'enabled')::boolean and p_user is not null then
+    select greatest(coalesce(balance, 0), 0) into v_available from public.dev_points_accounts where user_id = p_user;
+    v_available := floor(coalesce(v_available, 0));
+  end if;
+  if coalesce(p_points, 0) > 0 and v_after > 0 then
+    if not (v_loyalty ->> 'enabled')::boolean then
+      v_points_note := 'This shop does not take points at the moment.';
+    elsif v_available <= 0 then
+      v_points_note := 'You have no points to spend yet.';
+    else
+      v_cap := round(v_after * (v_loyalty ->> 'max_percent')::numeric / 100, 2);
+      v_points := least(floor(p_points), v_available, floor(v_cap / v_point_value));
+      v_value := round(v_points * v_point_value, 2);
+      -- Never leave an amount a card cannot pay (between 0 and $0.50): spend fewer points instead.
+      if v_after - v_value > 0 and v_after - v_value < 0.5 then
+        v_points := greatest(floor((v_after - 0.5) / v_point_value), 0);
+        v_value := round(v_points * v_point_value, 2);
+      end if;
+      if v_points <= 0 then
+        v_points := 0;
+        v_value := 0;
+        v_points_note := 'Points cannot pay for this order: what is left would be below the smallest card payment.';
+      end if;
+    end if;
+  end if;
+  v_amount := round(v_after - v_value, 2);
+  return jsonb_build_object(
+    'product_id', v_product.id, 'title', v_product.title, 'kind', v_product.kind,
+    'list_price', v_product.price, 'price', v_price, 'on_sale', v_price < v_product.price,
+    'coupon_code', case when v_discount > 0 then v_code else '' end, 'coupon_id', case when v_discount > 0 then v_coupon.id end,
+    'coupon_error', v_coupon_error, 'discount', v_discount,
+    'points_available', v_available, 'points_used', v_points, 'points_value', v_value, 'points_note', v_points_note,
+    'point_value', v_point_value, 'loyalty', (v_loyalty ->> 'enabled')::boolean,
+    'amount', v_amount, 'currency', 'usd',
+    'points_to_earn', case when (v_loyalty ->> 'enabled')::boolean then floor(v_amount * (v_loyalty ->> 'earn_rate')::numeric) else 0 end
+  );
+end;
+$$;
+
+-- Opens an order at the stored price. service_role only: the browser can ask for a product, never for an amount. A coupon, points
+-- and a referral code are applied here (20261216): a bad coupon refuses the order with the reason, points are spent at once (and
+-- given back if the order fails or is abandoned), and an order nothing is left to pay for becomes a free order ('free').
+drop function if exists public.dev_place_order(uuid, uuid, text);
+create or replace function public.dev_place_order(
+  p_product uuid, p_user uuid, p_provider text, p_coupon text default '', p_points numeric default 0, p_referral text default ''
+)
 returns jsonb language plpgsql volatile security definer set search_path = public as $$
 declare
   v_product public.dev_products%rowtype;
   v_order public.dev_orders%rowtype;
+  v_quote jsonb;
+  v_provider text := p_provider;
+  v_items uuid[];
 begin
   if auth.role() <> 'service_role' then
     raise exception 'Only the server can open an order.' using errcode = '42501';
   end if;
   select * into v_product from public.dev_products where id = p_product and status = 'published' and managed_by = '';
-  if v_product.id is null or not exists (
-    select 1 from public.dev_versions v where v.product_id = v_product.id and v.version = v_product.current_version and v.status = 'published'
-  ) then
+  if v_product.id is null then
     raise exception 'That plugin is not for sale.' using errcode = 'P0002';
   end if;
-  if exists (
-    select 1 from public.dev_licenses l
-    where l.product_id = v_product.id and l.user_id = p_user and l.status = 'active'
-      and (l.expires_at is null or l.expires_at > now())
-  ) then
-    raise exception 'You already have a valid licence for this plugin.' using errcode = '23505';
+  if v_product.kind = 'bundle' then
+    -- Every plugin in it must be on sale with a live version, or the buyer would pay for a licence with nothing to download.
+    if exists (
+      select 1 from unnest(v_product.bundle_items) as want(id)
+      where not exists (
+        select 1 from public.dev_products i
+        join public.dev_versions v on v.product_id = i.id and v.version = i.current_version and v.status = 'published'
+        where i.id = want.id and i.status = 'published' and i.managed_by = '' and i.kind = 'plugin'
+      )
+    ) then
+      raise exception 'This bundle is not for sale right now: one of its plugins is not available.' using errcode = 'P0002';
+    end if;
+    select array_agg(want.id) into v_items from unnest(v_product.bundle_items) as want(id)
+     where not exists (
+       select 1 from public.dev_licenses l where l.product_id = want.id and l.user_id = p_user and l.status = 'active'
+         and (l.expires_at is null or l.expires_at > now()));
+    if v_items is null then
+      raise exception 'You already have a valid licence for every plugin in this bundle.' using errcode = '23505';
+    end if;
+  else
+    if not exists (
+      select 1 from public.dev_versions v where v.product_id = v_product.id and v.version = v_product.current_version and v.status = 'published'
+    ) then
+      raise exception 'That plugin is not for sale.' using errcode = 'P0002';
+    end if;
+    if exists (
+      select 1 from public.dev_licenses l
+      where l.product_id = v_product.id and l.user_id = p_user and l.status = 'active'
+        and (l.expires_at is null or l.expires_at > now())
+    ) then
+      raise exception 'You already have a valid licence for this plugin.' using errcode = '23505';
+    end if;
   end if;
   if v_product.price = 0 and p_provider <> 'free' then
     raise exception 'This plugin is free; claim it instead of paying.' using errcode = '22023';
   end if;
+  -- One order at a time per buyer for the points: the balance is read and spent under this lock.
+  perform 1 from public.dev_points_accounts where user_id = p_user for update;
+  perform public.dev_points_release_stale(p_user);
+  v_quote := public.dev_quote(v_product.id, p_user, p_coupon, p_points);
+  if coalesce(v_quote ->> 'coupon_error', '') <> '' then
+    raise exception '%', v_quote ->> 'coupon_error' using errcode = '22023';
+  end if;
+  if coalesce(p_points, 0) > 0 and (v_quote ->> 'points_used')::numeric = 0 and (v_quote ->> 'amount')::numeric > 0 then
+    raise exception '%', coalesce(nullif(v_quote ->> 'points_note', ''), 'Your points cannot pay for this order.') using errcode = '22023';
+  end if;
+  if (v_quote ->> 'amount')::numeric = 0 then
+    v_provider := 'free';
   -- 'stripe', 'nowpayments', or a gateway a plugin added (its id; the server only passes a gateway this shop has switched on).
-  if v_product.price > 0 and (p_provider = 'free' or p_provider !~ '^[a-z][a-z0-9_-]{1,30}$') then
+  elsif p_provider = 'free' or p_provider !~ '^[a-z][a-z0-9_-]{1,30}$' or p_provider = 'bundle' then
     raise exception 'Choose a payment method.' using errcode = '22023';
   end if;
-  insert into public.dev_orders (product_id, buyer_id, provider, amount, currency)
-  values (v_product.id, p_user, p_provider, v_product.price, 'usd')
+  insert into public.dev_orders (product_id, buyer_id, provider, amount, currency, list_price, discount, coupon_id, coupon_code, points_used, points_value)
+  values (v_product.id, p_user, v_provider, (v_quote ->> 'amount')::numeric, 'usd', (v_quote ->> 'price')::numeric,
+          (v_quote ->> 'discount')::numeric, nullif(v_quote ->> 'coupon_id', '')::uuid, coalesce(v_quote ->> 'coupon_code', ''),
+          (v_quote ->> 'points_used')::numeric, (v_quote ->> 'points_value')::numeric)
   returning * into v_order;
+  if v_order.points_used > 0 then
+    perform public.dev_points_post_internal(p_user, -v_order.points_used, 'redeem', v_order.id::text, format('Spent on %s', v_product.title), null, false);
+  end if;
+  if coalesce(p_referral, '') <> '' then
+    perform public.dev_referral_attach_internal(p_user, p_referral);
+  end if;
   return jsonb_build_object('order_id', v_order.id, 'amount', v_order.amount, 'currency', v_order.currency,
-    'slug', v_product.slug, 'title', v_product.title, 'license_days', v_product.license_days);
+    'slug', v_product.slug, 'title', v_product.title, 'license_days', v_product.license_days, 'kind', v_product.kind,
+    'provider', v_order.provider, 'list_price', v_order.list_price, 'discount', v_order.discount, 'coupon_code', v_order.coupon_code,
+    'points_used', v_order.points_used, 'points_value', v_order.points_value);
 end;
 $$;
 
@@ -282,6 +621,9 @@ begin
   end if;
   if v_order.status not in ('pending') then
     raise exception 'This order is % and cannot be completed.', v_order.status using errcode = '22023';
+  end if;
+  if exists (select 1 from public.dev_products where id = v_order.product_id and kind = 'bundle') then
+    raise exception 'A bundle order is completed with dev_complete_bundle (one licence per plugin).' using errcode = '22023';
   end if;
   if v_order.provider <> 'free' then
     if coalesce(p_provider_ref, '') = '' then
@@ -341,7 +683,8 @@ begin
 end;
 $$;
 
--- The signed-in buyer's own licences, with the plugin they are for and the order that paid for them (for "Ask for a refund").
+-- The signed-in buyer's own licences, with the plugin they are for and the order that paid for them (for "Ask for a refund"). A
+-- licence from a bundle (20261216) names the bundle and its order: the bundle is what was paid for, so it is what is refunded.
 create or replace function public.dev_my_licenses()
 returns jsonb language plpgsql stable security definer set search_path = public as $$
 begin
@@ -352,12 +695,19 @@ begin
     select jsonb_agg(jsonb_build_object(
       'id', l.id, 'plugin', p.slug, 'title', p.title, 'license_key', l.license_key, 'status', l.status,
       'expires_at', l.expires_at, 'domain', l.domain, 'version', p.current_version, 'created_at', l.created_at,
-      'order_id', o.id, 'order_status', o.status, 'amount', o.amount, 'currency', o.currency, 'provider', o.provider,
-      'refunded_amount', o.refunded_amount, 'paid_at', o.paid_at, 'selling_rules', p.selling_rules
+      'order_id', coalesce(po.id, o.id), 'order_status', coalesce(po.status, o.status), 'amount', coalesce(po.amount, o.amount),
+      'currency', coalesce(po.currency, o.currency), 'provider', coalesce(po.provider, o.provider),
+      'refunded_amount', coalesce(po.refunded_amount, o.refunded_amount), 'paid_at', coalesce(po.paid_at, o.paid_at),
+      'selling_rules', coalesce(bp.selling_rules, p.selling_rules),
+      'bundle', case when bp.id is not null then jsonb_build_object('slug', bp.slug, 'title', bp.title) end,
+      'discount', coalesce(po.discount, o.discount), 'coupon_code', coalesce(po.coupon_code, o.coupon_code),
+      'points_used', coalesce(po.points_used, o.points_used), 'points_value', coalesce(po.points_value, o.points_value)
     ) order by l.created_at desc)
     from public.dev_licenses l
     join public.dev_products p on p.id = l.product_id
     join public.dev_orders o on o.id = l.order_id
+    left join public.dev_orders po on po.id = o.parent_order_id
+    left join public.dev_products bp on bp.id = po.product_id
     where l.user_id = auth.uid()
   ), '[]'::jsonb);
 end;
@@ -643,8 +993,13 @@ begin
   update public.dev_orders
      set refunded_amount = least(v_refunded, amount), refunded_at = now(), status = case when v_full then 'refunded' else status end
    where id = v_order.id;
+  -- A bundle order's plugins (child orders, 20261216) follow it.
+  if v_full then
+    update public.dev_orders set status = 'refunded', refunded_at = now() where parent_order_id = v_order.id and status = 'paid';
+  end if;
   if v_full or v_row.revoke_license then
-    update public.dev_licenses set status = 'revoked', revoked_at = now() where order_id = v_order.id and status <> 'revoked';
+    update public.dev_licenses set status = 'revoked', revoked_at = now()
+     where (order_id = v_order.id or order_id in (select id from public.dev_orders where parent_order_id = v_order.id)) and status <> 'revoked';
     v_revoked := found;
   end if;
   update public.dev_refunds
@@ -741,11 +1096,13 @@ end;
 $$;
 
 revoke execute on function public.dev_touch() from public, anon, authenticated;
-revoke execute on function public.dev_place_order(uuid, uuid, text) from public, anon, authenticated;
+revoke execute on function public.dev_place_order(uuid, uuid, text, text, numeric, text) from public, anon, authenticated;
+revoke execute on function public.dev_quote(uuid, uuid, text, numeric) from public, anon, authenticated;
 revoke execute on function public.dev_complete_order(uuid, text, numeric, text, text, text, timestamptz) from public, anon, authenticated;
 revoke execute on function public.dev_verify_license(text, text) from public, anon, authenticated;
 revoke execute on function public.dev_record_version(jsonb) from public, anon, authenticated;
-grant execute on function public.dev_place_order(uuid, uuid, text) to service_role;
+grant execute on function public.dev_place_order(uuid, uuid, text, text, numeric, text) to service_role;
+grant execute on function public.dev_quote(uuid, uuid, text, numeric) to service_role;
 grant execute on function public.dev_complete_order(uuid, text, numeric, text, text, text, timestamptz) to service_role;
 grant execute on function public.dev_verify_license(text, text) to service_role;
 grant execute on function public.dev_record_version(jsonb) to service_role;
@@ -822,6 +1179,12 @@ alter table public.dev_listings add column if not exists sent_repo text not null
 alter table public.dev_listings add column if not exists backup_consent boolean not null default false;
 -- The selling rules last sent with the listing (canonical text, lib/sellingRules.mjs), so a changed rule is sent by itself (20261203).
 alter table public.dev_listings add column if not exists sent_rules text not null default '';
+-- The tags last sent with the listing (comma separated), so changed tags are sent by themselves (20261220).
+alter table public.dev_listings add column if not exists sent_tags text not null default '';
+-- The listing's icon and banner, picked from this site's Media library, and what was last sent ("icon banner"), so a change is sent by itself (20261220).
+alter table public.dev_products add column if not exists icon_url text not null default '';
+alter table public.dev_products add column if not exists banner_url text not null default '';
+alter table public.dev_listings add column if not exists sent_images text not null default '';
 alter table public.dev_listings enable row level security;
 drop policy if exists "Owners read developer listings" on public.dev_listings;
 create policy "Owners read developer listings"
@@ -862,5 +1225,347 @@ drop trigger if exists dev_licenses_revoked_at on public.dev_licenses;
 create trigger dev_licenses_revoked_at before update of status on public.dev_licenses
   for each row execute function public.dev_licenses_revoked_at();
 create index if not exists dev_licenses_revoked_idx on public.dev_licenses(status) where status = 'revoked';
+
+-- Bundles, coupons and loyalty points: functions (20261216) ------------------------------------------------------------------
+
+drop trigger if exists dev_coupons_touch on public.dev_coupons;
+create trigger dev_coupons_touch before update on public.dev_coupons for each row execute function public.dev_touch();
+
+-- The loyalty settings with their defaults, every value bounded. Off until the owner switches it on.
+--   earn_rate        points per dollar paid with money (1 = one point per $1)        point_value   dollars one point is worth
+--   max_percent      most of an order (after a coupon) points may pay               referral_points  points for the referrer of a new buyer
+create or replace function public.dev_loyalty()
+returns jsonb language plpgsql stable security definer set search_path = public as $$
+declare
+  v jsonb;
+  num numeric;
+begin
+  select coalesce(loyalty, '{}'::jsonb) into v from public.dev_settings where id;
+  v := coalesce(v, '{}'::jsonb);
+  return jsonb_build_object(
+    'enabled', coalesce((v ->> 'enabled')::boolean, false),
+    'earn_rate', case when coalesce(v ->> 'earn_rate', '') ~ '^[0-9]{1,4}(\.[0-9]{1,2})?$' then least((v ->> 'earn_rate')::numeric, 1000) else 1 end,
+    'point_value', case when coalesce(v ->> 'point_value', '') ~ '^[0-9]{1,4}(\.[0-9]{1,4})?$' and (v ->> 'point_value')::numeric > 0 then least((v ->> 'point_value')::numeric, 1000) else 0.01 end,
+    'max_percent', case when coalesce(v ->> 'max_percent', '') ~ '^[0-9]{1,3}$' then least(greatest((v ->> 'max_percent')::integer, 1), 100) else 50 end,
+    'referral_enabled', coalesce((v ->> 'referral_enabled')::boolean, false),
+    'referral_points', case when coalesce(v ->> 'referral_points', '') ~ '^[0-9]{1,6}$' then (v ->> 'referral_points')::integer else 500 end
+  );
+end;
+$$;
+
+-- What the store may show anyone: whether points are on and what they are worth. No balances.
+create or replace function public.dev_loyalty_public()
+returns jsonb language sql stable security definer set search_path = public as $$
+  select public.dev_loyalty();
+$$;
+
+-- One change to a buyer's points, once per (kind, reference). Never called by a role: only by the functions in this file.
+create or replace function public.dev_points_post_internal(
+  p_user uuid, p_points numeric, p_kind text, p_reference text default '', p_note text default '', p_actor uuid default null, p_allow_negative boolean default false
+)
+returns jsonb language plpgsql volatile security definer set search_path = public as $$
+declare
+  v_points numeric := round(coalesce(p_points, 0), 2);
+  v_balance numeric;
+  v_row public.dev_points_ledger%rowtype;
+begin
+  if v_points = 0 or p_user is null then
+    return jsonb_build_object('skipped', true);
+  end if;
+  if coalesce(p_reference, '') <> '' then
+    select * into v_row from public.dev_points_ledger where kind = p_kind and reference = p_reference;
+    if v_row.id is not null then
+      return to_jsonb(v_row) || jsonb_build_object('repeat', true);
+    end if;
+  end if;
+  insert into public.dev_points_accounts (user_id) values (p_user) on conflict (user_id) do nothing;
+  select balance into v_balance from public.dev_points_accounts where user_id = p_user for update;
+  if v_balance + v_points < 0 and not p_allow_negative then
+    raise exception 'Not enough points: % available.', floor(v_balance) using errcode = '22023';
+  end if;
+  update public.dev_points_accounts
+     set balance = balance + v_points,
+         earned = earned + case when p_kind in ('earn', 'referral') or (p_kind = 'adjust' and v_points > 0) then v_points else 0 end,
+         spent = spent + case when p_kind = 'redeem' then -v_points when p_kind = 'release' then -v_points else 0 end,
+         updated_at = now()
+   where user_id = p_user
+  returning balance into v_balance;
+  insert into public.dev_points_ledger (user_id, points, balance_after, kind, reference, note, actor)
+  values (p_user, v_points, v_balance, p_kind, left(coalesce(p_reference, ''), 120), left(coalesce(p_note, ''), 500), p_actor)
+  returning * into v_row;
+  return to_jsonb(v_row) || jsonb_build_object('repeat', false);
+end;
+$$;
+
+-- The owner grants or takes points (a reason of 3+ characters, shown to the buyer). p_nonce makes a double click one change.
+create or replace function public.dev_points_adjust(p_user uuid, p_points numeric, p_note text, p_actor uuid, p_nonce text default '')
+returns jsonb language plpgsql volatile security definer set search_path = public as $$
+begin
+  if auth.role() <> 'service_role' then
+    raise exception 'Only the server can change points.' using errcode = '42501';
+  end if;
+  if length(trim(coalesce(p_note, ''))) < 3 then
+    raise exception 'Say why the points change: the buyer reads it.' using errcode = '22023';
+  end if;
+  if coalesce(p_points, 0) = 0 or abs(p_points) > 1000000 then
+    raise exception 'Enter the points to add, or a negative number to take away.' using errcode = '22023';
+  end if;
+  return public.dev_points_post_internal(p_user, round(p_points), 'adjust',
+    case when coalesce(p_nonce, '') ~ '^[A-Za-z0-9-]{8,64}$' then 'adjust:' || p_nonce else '' end, trim(p_note), p_actor, false);
+end;
+$$;
+
+-- Points spent on an order nobody finished (pending for 48 hours) go back. The order stays as it is: if it is paid after all,
+-- the trigger spends them again.
+create or replace function public.dev_points_release_stale(p_user uuid)
+returns integer language plpgsql volatile security definer set search_path = public as $$
+declare
+  v_order record;
+  v_count integer := 0;
+begin
+  for v_order in
+    select o.id, o.buyer_id, o.points_used from public.dev_orders o
+     where o.buyer_id = p_user and o.status = 'pending' and o.points_used > 0 and o.created_at < now() - interval '48 hours'
+       and not exists (select 1 from public.dev_points_ledger l where l.kind = 'release' and l.reference = o.id::text)
+  loop
+    perform public.dev_points_post_internal(v_order.buyer_id, v_order.points_used, 'release', v_order.id::text, 'The order was not finished.', null, false);
+    v_count := v_count + 1;
+  end loop;
+  return v_count;
+end;
+$$;
+
+-- A buyer's referral code, made on first use (8 characters without look-alikes such as 0/O and 1/I).
+create or replace function public.dev_referral_code(p_user uuid)
+returns text language plpgsql volatile security definer set search_path = public as $$
+declare
+  v_code text;
+  v_alphabet constant text := 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  v_bytes bytea;
+begin
+  if auth.role() <> 'service_role' then
+    raise exception 'Only the server can read referral codes.' using errcode = '42501';
+  end if;
+  select code into v_code from public.dev_referral_codes where user_id = p_user;
+  if v_code is not null then
+    return v_code;
+  end if;
+  for attempt in 1..8 loop
+    v_bytes := decode(replace(gen_random_uuid()::text, '-', ''), 'hex'); -- gen_random_uuid() is in pg_catalog (gen_random_bytes() is not reachable with search_path = public on Supabase).
+    v_code := '';
+    for i in 0..7 loop
+      v_code := v_code || substr(v_alphabet, (get_byte(v_bytes, i) % 32) + 1, 1);
+    end loop;
+    begin
+      insert into public.dev_referral_codes (user_id, code) values (p_user, v_code);
+      return v_code;
+    exception when unique_violation then
+      select code into v_code from public.dev_referral_codes where user_id = p_user;
+      if v_code is not null then
+        return v_code;
+      end if;
+    end;
+  end loop;
+  raise exception 'A referral code could not be made. Try again.' using errcode = '40001';
+end;
+$$;
+
+-- Records who referred a buyer, at their order. Quiet on any problem: a referral never stops a sale.
+create or replace function public.dev_referral_attach_internal(p_user uuid, p_code text)
+returns text language plpgsql volatile security definer set search_path = public as $$
+declare
+  v_code text := upper(regexp_replace(coalesce(p_code, ''), '[^A-Za-z0-9]', '', 'g'));
+  v_referrer uuid;
+begin
+  if not (public.dev_loyalty() ->> 'referral_enabled')::boolean or v_code !~ '^[A-Z2-9]{8}$' then
+    return 'off';
+  end if;
+  select user_id into v_referrer from public.dev_referral_codes where code = v_code;
+  if v_referrer is null or v_referrer = p_user then
+    return 'unknown';
+  end if;
+  -- Only a new buyer: nothing paid in this shop before.
+  if exists (select 1 from public.dev_orders where buyer_id = p_user and status in ('paid', 'refunded') and amount > 0) then
+    return 'existing_buyer';
+  end if;
+  insert into public.dev_referrals (referred_id, referrer_id, code) values (p_user, v_referrer, v_code) on conflict (referred_id) do nothing;
+  return 'pending';
+end;
+$$;
+
+-- Points follow an order's status: earned when it is paid with money (and the referrer's points on a referred buyer's first paid
+-- order), given back when it fails, and on a full refund the spent points return and the earned ones are taken back.
+create or replace function public.dev_orders_loyalty()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare
+  v_loyalty jsonb;
+  v_earn numeric;
+  v_ref public.dev_referrals%rowtype;
+begin
+  if new.status is not distinct from old.status or new.parent_order_id is not null then
+    return null;
+  end if;
+  if new.status = 'failed' and new.points_used > 0 then
+    perform public.dev_points_post_internal(new.buyer_id, new.points_used, 'release', new.id::text, 'The payment did not go through.', null, false);
+  elsif new.status = 'paid' and old.status = 'pending' then
+    -- Released while it waited (abandoned for 48 hours), then paid after all: spent again, even below zero.
+    if new.points_used > 0 and exists (select 1 from public.dev_points_ledger where kind = 'release' and reference = new.id::text) then
+      perform public.dev_points_post_internal(new.buyer_id, -new.points_used, 'redeem', 'again:' || new.id, 'Spent on an order paid late.', null, true);
+    end if;
+    v_loyalty := public.dev_loyalty();
+    if (v_loyalty ->> 'enabled')::boolean and new.amount > 0 then
+      v_earn := floor(new.amount * (v_loyalty ->> 'earn_rate')::numeric);
+      if v_earn > 0 then
+        perform public.dev_points_post_internal(new.buyer_id, v_earn, 'earn', new.id::text, 'Earned with an order.', null, false);
+        update public.dev_orders set points_earned = v_earn where id = new.id;
+      end if;
+    end if;
+    if new.amount > 0 then
+      select * into v_ref from public.dev_referrals where referred_id = new.buyer_id and status = 'pending' for update;
+      if v_ref.referred_id is not null then
+        if (v_loyalty ->> 'referral_enabled')::boolean and (v_loyalty ->> 'referral_points')::numeric > 0 then
+          perform public.dev_points_post_internal(v_ref.referrer_id, (v_loyalty ->> 'referral_points')::numeric, 'referral', v_ref.referred_id::text,
+            'A buyer you referred made their first order.', null, false);
+          update public.dev_referrals set status = 'credited', order_id = new.id, points = (v_loyalty ->> 'referral_points')::numeric, credited_at = now()
+           where referred_id = v_ref.referred_id;
+        else
+          update public.dev_referrals set status = 'refused', order_id = new.id, reason = 'Referrals earned no points when the order was paid.', credited_at = now()
+           where referred_id = v_ref.referred_id;
+        end if;
+      end if;
+    end if;
+  elsif new.status = 'refunded' and old.status = 'paid' then
+    if new.points_used > 0 then
+      perform public.dev_points_post_internal(new.buyer_id, new.points_used, 'reverse', 'return:' || new.id, 'Points spent on a refunded order.', null, false);
+    end if;
+    if new.points_earned > 0 then
+      perform public.dev_points_post_internal(new.buyer_id, -new.points_earned, 'reverse', 'unearn:' || new.id, 'Points earned with a refunded order.', null, true);
+    end if;
+  end if;
+  return null;
+end;
+$$;
+drop trigger if exists dev_orders_loyalty on public.dev_orders;
+create trigger dev_orders_loyalty after update of status on public.dev_orders for each row execute function public.dev_orders_loyalty();
+
+-- Marks a bundle order paid and records one child order and one licence per plugin in it, once. service_role only, after the
+-- provider confirmed the payment (or for a free order). p_licenses: [{ product_id, serial, key, expires }] for exactly the bundle's
+-- plugins, keys signed by the server. A repeated call returns the licences already made (repeat: true) and mints nothing.
+create or replace function public.dev_complete_bundle(p_order uuid, p_provider_ref text, p_amount numeric, p_currency text, p_licenses jsonb)
+returns jsonb language plpgsql volatile security definer set search_path = public as $$
+declare
+  v_order public.dev_orders%rowtype;
+  v_bundle public.dev_products%rowtype;
+  v_entry jsonb;
+  v_child uuid;
+  v_wanted uuid[];
+  v_given uuid[];
+begin
+  if auth.role() <> 'service_role' then
+    raise exception 'Only the server can complete an order.' using errcode = '42501';
+  end if;
+  select * into v_order from public.dev_orders where id = p_order for update;
+  if v_order.id is null then
+    raise exception 'Order not found.' using errcode = 'P0002';
+  end if;
+  select * into v_bundle from public.dev_products where id = v_order.product_id;
+  if v_bundle.kind <> 'bundle' then
+    raise exception 'That order is not for a bundle.' using errcode = '22023';
+  end if;
+  if v_order.status = 'paid' and exists (select 1 from public.dev_orders where parent_order_id = v_order.id) then
+    return jsonb_build_object('repeat', true, 'bundle', true, 'licenses', public.dev_bundle_licenses(v_order.id));
+  end if;
+  if v_order.status <> 'pending' then
+    raise exception 'This order is % and cannot be completed.', v_order.status using errcode = '22023';
+  end if;
+  if v_order.provider <> 'free' then
+    if coalesce(p_provider_ref, '') = '' then
+      raise exception 'The provider did not name the payment.' using errcode = '22023';
+    end if;
+    if lower(coalesce(p_currency, '')) <> v_order.currency or coalesce(p_amount, 0) < v_order.amount then
+      raise exception 'The payment (% %) does not cover the order (% %).', p_amount, p_currency, v_order.amount, v_order.currency using errcode = '22023';
+    end if;
+  end if;
+  select array_agg(id order by id) into v_wanted from unnest(v_bundle.bundle_items) as id;
+  select array_agg((value ->> 'product_id')::uuid order by (value ->> 'product_id')::uuid) into v_given
+    from jsonb_array_elements(coalesce(p_licenses, '[]'::jsonb));
+  if v_given is distinct from v_wanted then
+    raise exception 'A licence is needed for each plugin in the bundle, once.' using errcode = '22023';
+  end if;
+  update public.dev_orders set status = 'paid', paid_at = now(), provider_ref = coalesce(p_provider_ref, '') where id = v_order.id;
+  for v_entry in select value from jsonb_array_elements(p_licenses) loop
+    if coalesce(v_entry ->> 'key', '') = '' or coalesce(v_entry ->> 'serial', '') = '' then
+      raise exception 'A licence key is required.' using errcode = '22023';
+    end if;
+    insert into public.dev_orders (product_id, buyer_id, provider, amount, currency, status, paid_at, parent_order_id, list_price, platform_ref)
+    values ((v_entry ->> 'product_id')::uuid, v_order.buyer_id, 'bundle', 0, v_order.currency, 'paid', now(), v_order.id, 0, v_order.platform_ref)
+    returning id into v_child;
+    insert into public.dev_licenses (product_id, order_id, user_id, license_key, serial, expires_at)
+    values ((v_entry ->> 'product_id')::uuid, v_child, v_order.buyer_id, v_entry ->> 'key', v_entry ->> 'serial', nullif(v_entry ->> 'expires', '')::timestamptz);
+  end loop;
+  return jsonb_build_object('repeat', false, 'bundle', true, 'licenses', public.dev_bundle_licenses(v_order.id));
+end;
+$$;
+
+-- The licences a bundle order made (for the completion answer).
+create or replace function public.dev_bundle_licenses(p_order uuid)
+returns jsonb language sql stable security definer set search_path = public as $$
+  select coalesce(jsonb_agg(jsonb_build_object('order_id', o.id, 'product_id', o.product_id, 'slug', p.slug, 'license_id', l.id, 'license_key', l.license_key) order by p.slug), '[]'::jsonb)
+  from public.dev_orders o
+  join public.dev_products p on p.id = o.product_id
+  join public.dev_licenses l on l.order_id = o.id
+  where o.parent_order_id = p_order;
+$$;
+
+-- A buyer's points: balance, the last 50 changes, their referral code and how their referrals went. service_role only (the server
+-- passes the signed-in account).
+create or replace function public.dev_points_summary(p_user uuid)
+returns jsonb language plpgsql volatile security definer set search_path = public as $$
+declare
+  v_account public.dev_points_accounts%rowtype;
+  v_loyalty jsonb := public.dev_loyalty();
+begin
+  if auth.role() <> 'service_role' then
+    raise exception 'Only the server can read points.' using errcode = '42501';
+  end if;
+  perform public.dev_points_release_stale(p_user);
+  select * into v_account from public.dev_points_accounts where user_id = p_user;
+  return jsonb_build_object(
+    'settings', v_loyalty,
+    'balance', coalesce(v_account.balance, 0), 'earned', coalesce(v_account.earned, 0), 'spent', coalesce(v_account.spent, 0),
+    'worth', round(greatest(coalesce(v_account.balance, 0), 0) * (v_loyalty ->> 'point_value')::numeric, 2),
+    'ledger', coalesce((select jsonb_agg(jsonb_build_object('points', l.points, 'balance_after', l.balance_after, 'kind', l.kind, 'note', l.note, 'created_at', l.created_at) order by l.created_at desc)
+                        from (select * from public.dev_points_ledger where user_id = p_user order by created_at desc limit 50) l), '[]'::jsonb),
+    'referral', case when (v_loyalty ->> 'referral_enabled')::boolean then jsonb_build_object(
+      'code', public.dev_referral_code(p_user),
+      'pending', (select count(*) from public.dev_referrals where referrer_id = p_user and status = 'pending'),
+      'credited', (select count(*) from public.dev_referrals where referrer_id = p_user and status = 'credited')
+    ) else null end
+  );
+end;
+$$;
+
+revoke execute on function public.dev_loyalty() from public, anon, authenticated;
+revoke execute on function public.dev_points_post_internal(uuid, numeric, text, text, text, uuid, boolean) from public, anon, authenticated, service_role;
+revoke execute on function public.dev_points_release_stale(uuid) from public, anon, authenticated, service_role;
+revoke execute on function public.dev_referral_attach_internal(uuid, text) from public, anon, authenticated, service_role;
+revoke execute on function public.dev_orders_loyalty() from public, anon, authenticated;
+revoke execute on function public.dev_bundle_licenses(uuid) from public, anon, authenticated;
+revoke execute on function public.dev_points_adjust(uuid, numeric, text, uuid, text) from public, anon, authenticated;
+revoke execute on function public.dev_referral_code(uuid) from public, anon, authenticated;
+revoke execute on function public.dev_complete_bundle(uuid, text, numeric, text, jsonb) from public, anon, authenticated;
+revoke execute on function public.dev_points_summary(uuid) from public, anon, authenticated;
+grant execute on function public.dev_loyalty() to service_role;
+grant execute on function public.dev_points_adjust(uuid, numeric, text, uuid, text) to service_role;
+grant execute on function public.dev_referral_code(uuid) to service_role;
+grant execute on function public.dev_complete_bundle(uuid, text, numeric, text, jsonb) to service_role;
+grant execute on function public.dev_points_summary(uuid) to service_role;
+grant execute on function public.dev_bundle_licenses(uuid) to service_role;
+-- Public on purpose: whether the shop takes points and what one is worth (no balances).
+grant execute on function public.dev_loyalty_public() to anon, authenticated, service_role;
+grant execute on function public.dev_price_now(numeric, numeric, timestamptz, timestamptz) to anon, authenticated, service_role;
+
+-- A bundle sent to the React-WP marketplace: which plugins it held when it was last sent (comma list of slugs).
+alter table public.dev_listings add column if not exists sent_items text not null default '';
 
 notify pgrst, 'reload schema';
